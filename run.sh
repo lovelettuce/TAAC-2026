@@ -10,7 +10,11 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
-    --num_workers 1 \
+    --num_workers 2 \
+    --num_epochs 1 \
+    --loss_type 'focal' \
+    --focal_alpha 0.9 \
+    --focal_gamma 2 \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
