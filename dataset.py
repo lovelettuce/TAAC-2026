@@ -153,6 +153,7 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        neg_keep_prob: float = 1.0,
     ) -> None:
         """
         Args:
@@ -170,8 +171,16 @@ class PCVRParquetDataset(IterableDataset):
             clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
+            neg_keep_prob: probability of keeping each raw negative example.
+                Positive examples are always kept. Use 1.0 to disable
+                downsampling.
         """
         super().__init__()
+
+        neg_keep_prob = float(neg_keep_prob)
+        if not 0.0 < neg_keep_prob <= 1.0:
+            raise ValueError(
+                f"neg_keep_prob must be in (0, 1], got {neg_keep_prob}")
 
         # Accept either a directory or a single file path.
         if os.path.isdir(parquet_path):
@@ -188,6 +197,7 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.neg_keep_prob = neg_keep_prob
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -267,7 +277,8 @@ class PCVRParquetDataset(IterableDataset):
         logging.info(
             f"PCVRParquetDataset: {self.num_rows} rows from "
             f"{len(self._parquet_files)} file(s), batch_size={batch_size}, "
-            f"buffer_batches={buffer_batches}, shuffle={shuffle}")
+            f"buffer_batches={buffer_batches}, shuffle={shuffle}, "
+            f"neg_keep_prob={neg_keep_prob}")
 
     def _load_schema(self, schema_path: str, seq_max_lens: Dict[str, int]) -> None:
         """Populate per-group schema information from ``schema_path``."""
@@ -346,6 +357,9 @@ class PCVRParquetDataset(IterableDataset):
             pf = pq.ParquetFile(file_path)
             for batch in pf.iter_batches(batch_size=self.batch_size, row_groups=[rg_idx]):
                 batch_dict = self._convert_batch(batch)
+                batch_dict = self._maybe_downsample_negatives(batch_dict)
+                if batch_dict is None:
+                    continue
                 if self.shuffle and self.buffer_batches > 1:
                     buffer.append(batch_dict)
                     if len(buffer) >= self.buffer_batches:
@@ -367,23 +381,85 @@ class PCVRParquetDataset(IterableDataset):
         re-slice and yield batch-sized chunks.
         """
         merged: Dict[str, torch.Tensor] = {}
-        non_tensor_keys: Dict[str, Any] = {}
+        merged_lists: Dict[str, List[Any]] = {}
+        meta_keys: Dict[str, Any] = {}
         for k in buffer[0].keys():
             if isinstance(buffer[0][k], torch.Tensor):
                 merged[k] = torch.cat([b[k] for b in buffer], dim=0)
+            elif (
+                isinstance(buffer[0][k], list)
+                and not k.startswith('_')
+                and len(buffer[0][k]) == buffer[0]['label'].shape[0]
+            ):
+                merged_lists[k] = []
+                for b in buffer:
+                    merged_lists[k].extend(b[k])
             else:
-                non_tensor_keys[k] = buffer[0][k]
+                meta_keys[k] = buffer[0][k]
         total_rows = merged['label'].shape[0]
         rand_idx = torch.randperm(total_rows) if self.shuffle else torch.arange(total_rows)
         for i in range(0, total_rows, self.batch_size):
             end = min(i + self.batch_size, total_rows)
             batch: Dict[str, Any] = {k: v[rand_idx[i:end]] for k, v in merged.items()}
-            batch.update(non_tensor_keys)
+            for k, v in merged_lists.items():
+                batch[k] = [v[int(j)] for j in rand_idx[i:end]]
+            batch.update(meta_keys)
             yield batch
         del merged
         buffer.clear()
 
     # ---- Helpers ----
+
+    def _maybe_downsample_negatives(
+        self,
+        batch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Keep all positives and sample raw negatives for training batches."""
+        if self.neg_keep_prob >= 1.0:
+            return batch
+
+        labels = batch['label']
+        total_rows = int(labels.shape[0])
+        if total_rows == 0:
+            return None
+
+        keep_mask = labels > 0
+        neg_mask = ~keep_mask
+        neg_count = int(neg_mask.sum().item())
+        if neg_count > 0:
+            neg_keep = torch.rand(neg_count) < self.neg_keep_prob
+            keep_mask[neg_mask] = neg_keep
+
+        if not bool(keep_mask.any().item()):
+            neg_indices = torch.nonzero(neg_mask, as_tuple=False).flatten()
+            if neg_indices.numel() == 0:
+                return None
+            keep_mask[neg_indices[torch.randint(neg_indices.numel(), (1,))]] = True
+
+        row_idx = torch.nonzero(keep_mask, as_tuple=False).flatten()
+        if row_idx.numel() == total_rows:
+            return batch
+        return self._filter_batch_rows(batch, row_idx)
+
+    def _filter_batch_rows(
+        self,
+        batch: Dict[str, Any],
+        row_idx: torch.Tensor,
+    ) -> Dict[str, Any]:
+        """Apply one row selection to tensors and row-aligned Python lists."""
+        total_rows = int(batch['label'].shape[0])
+        filtered: Dict[str, Any] = {}
+        for k, v in batch.items():
+            if isinstance(v, torch.Tensor):
+                if v.dim() > 0 and v.shape[0] == total_rows:
+                    filtered[k] = v.index_select(0, row_idx.to(v.device))
+                else:
+                    filtered[k] = v
+            elif isinstance(v, list) and not k.startswith('_') and len(v) == total_rows:
+                filtered[k] = [v[int(i)] for i in row_idx]
+            else:
+                filtered[k] = v
+        return filtered
 
     def _record_oob(
         self,
@@ -681,6 +757,7 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    neg_keep_prob: Optional[float] = None,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -695,6 +772,14 @@ def get_pcvr_data(
         the model.
     """
     random.seed(seed)
+
+    if neg_keep_prob is None:
+        neg_keep_prob = float(os.environ.get('NEG_KEEP_PROB', '0.5'))
+    else:
+        neg_keep_prob = float(neg_keep_prob)
+    if not 0.0 < neg_keep_prob <= 1.0:
+        raise ValueError(
+            f"neg_keep_prob must be in (0, 1], got {neg_keep_prob}")
 
     import glob as _glob
     pq_files = sorted(_glob.glob(os.path.join(data_dir, '*.parquet')))
@@ -719,6 +804,9 @@ def get_pcvr_data(
 
     logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
                  f"{n_valid_rgs} valid ({valid_rows} rows)")
+    logging.info(
+        f"Negative downsampling: train neg_keep_prob={neg_keep_prob}, "
+        "valid neg_keep_prob=1.0")
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -729,6 +817,7 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        neg_keep_prob=neg_keep_prob,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -751,6 +840,7 @@ def get_pcvr_data(
         buffer_batches=0,
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
+        neg_keep_prob=1.0,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

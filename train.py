@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use (takes the first N%%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -84,6 +84,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--neg_keep_prob', type=float, default=None,
+                        help='Probability of keeping each raw negative training example. '
+                             'Positive examples and validation data are always kept. '
+                             'If omitted, dataset.py reads NEG_KEEP_PROB or defaults to 0.5.')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -249,6 +253,7 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        neg_keep_prob=args.neg_keep_prob,
     )
 
     # ---- NS groups ----

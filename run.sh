@@ -12,8 +12,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --num_workers 2 \
     --num_epochs 1 \
+    --neg_keep_prob 0.5 \
     --loss_type 'focal' \
-    --focal_alpha 0.9 \
+    --focal_alpha 0.7 \
     --focal_gamma 2 \
     "$@"
 
