@@ -8,6 +8,7 @@ import os
 import glob
 import shutil
 import logging
+from contextlib import nullcontext
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -58,6 +59,12 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        log_every_n_steps: int = 20,
+        grad_clip_norm: float = 1.0,
+        grad_clip_every_n_steps: int = 1,
+        empty_cache_after_eval: bool = False,
+        use_amp: bool = False,
+        amp_dtype: str = 'fp16',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -107,10 +114,30 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.log_every_n_steps: int = max(1, int(log_every_n_steps))
+        self.grad_clip_norm: float = float(grad_clip_norm)
+        self.grad_clip_every_n_steps: int = max(1, int(grad_clip_every_n_steps))
+        self.empty_cache_after_eval: bool = empty_cache_after_eval
+        self.use_amp: bool = (
+            bool(use_amp)
+            and torch.cuda.is_available()
+            and str(device).startswith('cuda')
+        )
+        self.amp_dtype = torch.bfloat16 if amp_dtype == 'bf16' else torch.float16
+        self.scaler = torch.cuda.amp.GradScaler(
+            enabled=self.use_amp and self.amp_dtype == torch.float16
+        )
+        self.grad_clip_params = [p for p in self.model.parameters() if p.requires_grad]
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+        logging.info(
+            f"Trainer speed options: amp={self.use_amp}, amp_dtype={amp_dtype}, "
+            f"log_every_n_steps={self.log_every_n_steps}, "
+            f"grad_clip_norm={self.grad_clip_norm}, "
+            f"grad_clip_every_n_steps={self.grad_clip_every_n_steps}, "
+            f"empty_cache_after_eval={self.empty_cache_after_eval}")
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -215,6 +242,12 @@ class PCVRHyFormerRankingTrainer:
                 device_batch[k] = v
         return device_batch
 
+    def _autocast_context(self):
+        """Return the CUDA autocast context used for train/eval forward passes."""
+        if self.use_amp:
+            return torch.cuda.amp.autocast(dtype=self.amp_dtype)
+        return nullcontext()
+
     def _handle_validation_result(
         self,
         total_step: int,
@@ -298,24 +331,38 @@ class PCVRHyFormerRankingTrainer:
         for epoch in range(1, self.num_epochs + 1):
             train_pbar = tqdm(enumerate(self.train_loader), total=len(self.train_loader),
                               dynamic_ncols=True)
-            loss_sum = 0.0
+            loss_sum: Optional[torch.Tensor] = None
+            log_loss_sum: Optional[torch.Tensor] = None
+            log_loss_count = 0
+            step_count = 0
 
             for step, batch in train_pbar:
-                loss = self._train_step(batch)
-                total_step += 1
-                loss_sum += loss
+                next_step = total_step + 1
+                loss_tensor = self._train_step(batch, next_step)
+                total_step = next_step
+                step_count += 1
+                if loss_sum is None:
+                    loss_sum = loss_tensor.new_zeros(())
+                    log_loss_sum = loss_tensor.new_zeros(())
+                loss_sum = loss_sum + loss_tensor
+                log_loss_sum = log_loss_sum + loss_tensor
+                log_loss_count += 1
 
-                if self.writer:
-                    self.writer.add_scalar('Loss/train', loss, total_step)
-
-                train_pbar.set_postfix({"loss": f"{loss:.4f}"})
+                if total_step % self.log_every_n_steps == 0:
+                    loss_value = (log_loss_sum / log_loss_count).item()
+                    if self.writer:
+                        self.writer.add_scalar('Loss/train', loss_value, total_step)
+                    train_pbar.set_postfix({"loss": f"{loss_value:.4f}"})
+                    log_loss_sum = loss_tensor.new_zeros(())
+                    log_loss_count = 0
 
                 # Step-level validation (only when eval_every_n_steps > 0).
                 if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
                     logging.info(f"Evaluating at step {total_step}")
                     val_auc, val_logloss = self.evaluate(epoch=epoch)
                     self.model.train()
-                    torch.cuda.empty_cache()
+                    if self.empty_cache_after_eval and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
                     logging.info(f"Step {total_step} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
 
@@ -329,11 +376,13 @@ class PCVRHyFormerRankingTrainer:
                         logging.info(f"Early stopping at step {total_step}")
                         return
 
-            logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
+            avg_loss = (loss_sum / max(1, step_count)).item() if loss_sum is not None else float('nan')
+            logging.info(f"Epoch {epoch}, Average Loss: {avg_loss}")
 
             val_auc, val_logloss = self.evaluate(epoch=epoch)
             self.model.train()
-            torch.cuda.empty_cache()
+            if self.empty_cache_after_eval and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
             logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
 
@@ -353,15 +402,25 @@ class PCVRHyFormerRankingTrainer:
             # for Click-Through Rate Prediction",
             # https://arxiv.org/pdf/2305.19531
             if epoch >= self.reinit_sparse_after_epoch and self.sparse_optimizer is not None:
+                if self.reinit_cardinality_threshold <= 0:
+                    logging.info("Skipping sparse optimizer rebuild because "
+                                 "reinit_cardinality_threshold<=0")
+                    continue
+
                 # Snapshot Adagrad state per parameter via data_ptr, so state
                 # of low-cardinality embeddings can be preserved across rebuild.
                 old_state: Dict[int, Any] = {}
                 for group in self.sparse_optimizer.param_groups:
                     for p in group['params']:
-                        if p.data_ptr() in self.sparse_optimizer.state:
+                        if p in self.sparse_optimizer.state:
                             old_state[p.data_ptr()] = self.sparse_optimizer.state[p]
 
                 reinit_ptrs = self.model.reinit_high_cardinality_params(self.reinit_cardinality_threshold)
+                if not reinit_ptrs:
+                    logging.info("Skipping sparse optimizer rebuild because no "
+                                 "Embedding parameters were re-initialized")
+                    continue
+
                 sparse_params = self.model.get_sparse_params()
                 self.sparse_optimizer = torch.optim.Adagrad(
                     sparse_params, lr=self.sparse_lr, weight_decay=self.sparse_weight_decay
@@ -399,33 +458,56 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets=seq_time_buckets,
         )
 
-    def _train_step(self, batch: Dict[str, Any]) -> float:
-        """Run a single training step and return the scalar loss value."""
+    def _train_step(self, batch: Dict[str, Any], total_step: int) -> torch.Tensor:
+        """Run a single training step and return a detached scalar loss tensor."""
         device_batch = self._batch_to_device(batch)
         label = device_batch['label'].float()
 
-        self.dense_optimizer.zero_grad()
+        self.dense_optimizer.zero_grad(set_to_none=True)
         if self.sparse_optimizer is not None:
-            self.sparse_optimizer.zero_grad()
+            self.sparse_optimizer.zero_grad(set_to_none=True)
 
         model_input = self._make_model_input(device_batch)
-        logits = self.model(model_input)  # (B, 1)
-        logits = logits.squeeze(-1)  # (B,)
+        with self._autocast_context():
+            logits = self.model(model_input)  # (B, 1)
+            logits = logits.squeeze(-1).float()  # (B,)
 
-        if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            if self.loss_type == 'focal':
+                loss = sigmoid_focal_loss(
+                    logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            else:
+                loss = F.binary_cross_entropy_with_logits(logits, label)
+
+        do_clip = (
+            self.grad_clip_norm > 0
+            and total_step % self.grad_clip_every_n_steps == 0
+        )
+
+        if self.scaler.is_enabled():
+            self.scaler.scale(loss).backward()
+            if do_clip:
+                self.scaler.unscale_(self.dense_optimizer)
+                if self.sparse_optimizer is not None:
+                    self.scaler.unscale_(self.sparse_optimizer)
+                # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug
+                # observed with certain tensor shapes in this project.
+                torch.nn.utils.clip_grad_norm_(
+                    self.grad_clip_params, max_norm=self.grad_clip_norm, foreach=False)
+            self.scaler.step(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.scaler.step(self.sparse_optimizer)
+            self.scaler.update()
         else:
-            loss = F.binary_cross_entropy_with_logits(logits, label)
-        loss.backward()
-        # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug observed
-        # with certain tensor shapes in this project.
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
+            loss.backward()
+            if do_clip:
+                torch.nn.utils.clip_grad_norm_(
+                    self.grad_clip_params, max_norm=self.grad_clip_norm, foreach=False)
 
-        self.dense_optimizer.step()
-        if self.sparse_optimizer is not None:
-            self.sparse_optimizer.step()
+            self.dense_optimizer.step()
+            if self.sparse_optimizer is not None:
+                self.sparse_optimizer.step()
 
-        return loss.item()
+        return loss.detach()
 
     def evaluate(self, epoch: Optional[int] = None) -> Tuple[float, float]:
         """Run validation over ``self.valid_loader`` and return ``(AUC, logloss)``.
@@ -443,7 +525,7 @@ class PCVRHyFormerRankingTrainer:
         all_logits_list = []
         all_labels_list = []
 
-        with torch.no_grad():
+        with torch.inference_mode():
             for step, batch in pbar:
                 logits, labels = self._evaluate_step(batch)
                 all_logits_list.append(logits.detach().cpu())
@@ -488,7 +570,8 @@ class PCVRHyFormerRankingTrainer:
         label = device_batch['label']
 
         model_input = self._make_model_input(device_batch)
-        logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
-        logits = logits.squeeze(-1)  # (B,)
+        with self._autocast_context():
+            logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
+            logits = logits.squeeze(-1).float()  # (B,)
 
         return logits, label

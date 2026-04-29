@@ -1,6 +1,5 @@
 import os
 import random
-import copy
 import logging
 import time
 from datetime import timedelta
@@ -162,6 +161,15 @@ class EarlyStopping:
             return False
         return True
 
+    def _snapshot_state_dict_cpu(
+        self, model: nn.Module
+    ) -> Dict[str, torch.Tensor]:
+        """Copy the best state_dict to CPU to avoid holding extra CUDA memory."""
+        return {
+            k: v.detach().cpu().clone()
+            for k, v in model.state_dict().items()
+        }
+
     def __call__(
         self,
         score: float,
@@ -196,7 +204,7 @@ class EarlyStopping:
             self.best_extra_metrics = extra_metrics
             self.best_saved_score = 0.0
             self.save_checkpoint(score, model)
-            self.best_model = copy.deepcopy(model.state_dict())
+            self.best_model = self._snapshot_state_dict_cpu(model)
         elif self._is_not_improved(score):
             self.counter += 1
             logging.info(f'{self.label}earlyStopping counter: {self.counter} / {self.patience}')
@@ -205,7 +213,7 @@ class EarlyStopping:
         else:
             logging.info(f'{self.label}earlyStopping counter reset!')
             self.best_score = score
-            self.best_model = copy.deepcopy(model.state_dict())
+            self.best_model = self._snapshot_state_dict_cpu(model)
             self.best_extra_metrics = extra_metrics
             self.save_checkpoint(score, model)
             self.counter = 0
@@ -233,20 +241,19 @@ class EarlyStopping:
         self.best_saved_score = score
 
 
-def set_seed(seed: int) -> None:
+def set_seed(seed: int, deterministic: bool = False) -> None:
     """Seed every RNG that can influence training reproducibility.
 
     Seeds ``random``, the ``PYTHONHASHSEED`` env var, NumPy, the CPU
-    PyTorch generator and all CUDA generators, then forces cuDNN into
-    deterministic mode.
+    PyTorch generator and all CUDA generators.
 
-    Note that full bitwise determinism on GPU also requires disabling
-    cuDNN auto-tuning (``torch.backends.cudnn.benchmark = False``) and may
-    come with a non-trivial throughput cost; this helper intentionally
-    only toggles ``deterministic`` to preserve speed for common use cases.
+    Deterministic GPU kernels can reduce throughput, so they are opt-in for
+    training-speed-focused runs.
 
     Args:
         seed: Non-negative integer seed shared by all RNGs listed above.
+        deterministic: if True, request deterministic cuDNN kernels and
+            disable cuDNN benchmark autotuning.
     """
     random.seed(seed)
     os.environ['PYTHONHASHSEED'] = str(seed)
@@ -254,7 +261,8 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.deterministic = deterministic
+    torch.backends.cudnn.benchmark = not deterministic
 
 
 def sigmoid_focal_loss(

@@ -71,6 +71,11 @@ def parse_args() -> argparse.Namespace:
     # Data pipeline.
     parser.add_argument('--num_workers', type=int, default=16,
                         help='Number of DataLoader workers')
+    parser.add_argument('--valid_num_workers', type=int, default=None,
+                        help='Validation DataLoader workers '
+                             '(default: min(4, --num_workers))')
+    parser.add_argument('--prefetch_factor', type=int, default=2,
+                        help='DataLoader prefetch factor when workers > 0')
     parser.add_argument('--buffer_batches', type=int, default=20,
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
@@ -88,6 +93,29 @@ def parse_args() -> argparse.Namespace:
                         help='Probability of keeping each raw negative training example. '
                              'Positive examples and validation data are always kept. '
                              'If omitted, dataset.py reads NEG_KEEP_PROB or defaults to 0.5.')
+    parser.add_argument('--log_every_n_steps', type=int, default=20,
+                        help='Log/progress refresh interval. Larger values reduce '
+                             'GPU synchronization overhead from loss.item().')
+    parser.add_argument('--grad_clip_norm', type=float, default=1.0,
+                        help='Max gradient norm. Use <=0 to disable clipping.')
+    parser.add_argument('--grad_clip_every_n_steps', type=int, default=1,
+                        help='Apply gradient clipping every N steps when enabled.')
+    parser.add_argument('--empty_cache_after_eval', action='store_true', default=False,
+                        help='Call torch.cuda.empty_cache() after validation. '
+                             'Disabled by default because it slows repeated eval/train transitions.')
+    parser.add_argument('--amp', dest='amp', action='store_true', default=False,
+                        help='Enable CUDA automatic mixed precision. Disabled by '
+                             'default because fp16 can produce non-finite loss '
+                             'for large recommender models.')
+    parser.add_argument('--no_amp', dest='amp', action='store_false',
+                        help='Disable CUDA automatic mixed precision')
+    parser.add_argument('--amp_dtype', type=str, default='fp16', choices=['fp16', 'bf16'],
+                        help='AMP autocast dtype')
+    parser.add_argument('--deterministic', action='store_true', default=False,
+                        help='Enable deterministic CUDA/cuDNN behavior. This can reduce throughput.')
+    parser.add_argument('--matmul_precision', type=str, default='high',
+                        choices=['highest', 'high', 'medium'],
+                        help='Float32 matmul precision; high/medium can enable faster TF32 paths.')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -205,7 +233,6 @@ def parse_args() -> argparse.Namespace:
     args.ckpt_dir = os.environ.get('TRAIN_CKPT_PATH', args.ckpt_dir)
     args.log_dir = os.environ.get('TRAIN_LOG_PATH', args.log_dir)
     args.tf_events_dir = os.environ.get('TRAIN_TF_EVENTS_PATH')
-
     return args
 
 
@@ -218,7 +245,12 @@ def main() -> None:
     Path(args.tf_events_dir).mkdir(parents=True, exist_ok=True)
 
     # Initialize logger and RNG.
-    set_seed(args.seed)
+    set_seed(args.seed, deterministic=args.deterministic)
+    if str(args.device).startswith('cuda'):
+        if hasattr(torch, 'set_float32_matmul_precision'):
+            torch.set_float32_matmul_precision(args.matmul_precision)
+        torch.backends.cuda.matmul.allow_tf32 = args.matmul_precision != 'highest'
+        torch.backends.cudnn.allow_tf32 = args.matmul_precision != 'highest'
     create_logger(os.path.join(args.log_dir, 'train.log'))
     logging.info(f"Args: {vars(args)}")
 
@@ -250,7 +282,9 @@ def main() -> None:
         valid_ratio=args.valid_ratio,
         train_ratio=args.train_ratio,
         num_workers=args.num_workers,
+        valid_num_workers=args.valid_num_workers,
         buffer_batches=args.buffer_batches,
+        prefetch_factor=args.prefetch_factor,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
         neg_keep_prob=args.neg_keep_prob,
@@ -355,6 +389,12 @@ def main() -> None:
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        log_every_n_steps=args.log_every_n_steps,
+        grad_clip_norm=args.grad_clip_norm,
+        grad_clip_every_n_steps=args.grad_clip_every_n_steps,
+        empty_cache_after_eval=args.empty_cache_after_eval,
+        use_amp=args.amp,
+        amp_dtype=args.amp_dtype,
     )
 
     trainer.train()

@@ -207,15 +207,14 @@ class RoPEMultiheadAttention(nn.Module):
         sdpa_attn_mask = None
         if key_padding_mask is not None:
             # key_padding_mask: (B, Lk), True = padding
-            # SDPA expects (B, 1, 1, Lk) bool mask, True = attend
+            # SDPA accepts broadcastable bool masks, True = attend.
             sdpa_attn_mask = ~key_padding_mask.unsqueeze(1).unsqueeze(2)  # (B, 1, 1, Lk)
-            sdpa_attn_mask = sdpa_attn_mask.expand(B, self.num_heads, Lq, Lk)
 
         if attn_mask is not None:
             # attn_mask: additive float mask (Lq, Lk), -inf means do not attend
             # Convert to bool: positions that are not -inf are True
             bool_attn = (attn_mask == 0)  # (Lq, Lk)
-            bool_attn = bool_attn.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, Lq, Lk)
+            bool_attn = bool_attn.unsqueeze(0).unsqueeze(0)  # (1, 1, Lq, Lk)
             if sdpa_attn_mask is not None:
                 sdpa_attn_mask = sdpa_attn_mask & bool_attn
             else:
@@ -1481,8 +1480,16 @@ class PCVRHyFormer(nn.Module):
         Returns:
             A set of data_ptr() values for reinitialized parameters.
         """
+        if cardinality_threshold <= 0:
+            logging.info("High-cardinality Embedding re-initialization disabled "
+                         "(cardinality_threshold<=0)")
+            return set()
+
         reinit_count = 0
         skip_count = 0
+        filtered_count = 0
+        max_reinitable_vocab = 0
+        max_filtered_vocab = 0
         reinit_ptrs = set()
 
         for emb_list, vocab_sizes, emb_index in [
@@ -1490,12 +1497,16 @@ class PCVRHyFormer(nn.Module):
             for d in self.seq_domains
         ]:
             for i, vs in enumerate(vocab_sizes):
+                vs_int = int(vs)
                 real_idx = emb_index[i]
                 if real_idx == -1:
                     # Skipped by emb_skip_threshold, no embedding to reinit
+                    filtered_count += 1
+                    max_filtered_vocab = max(max_filtered_vocab, vs_int)
                     continue
                 emb = emb_list[real_idx]
-                if int(vs) > cardinality_threshold:
+                max_reinitable_vocab = max(max_reinitable_vocab, vs_int)
+                if vs_int > cardinality_threshold:
                     nn.init.xavier_normal_(emb.weight.data)
                     emb.weight.data[0, :] = 0
                     reinit_ptrs.add(emb.weight.data_ptr())
@@ -1508,11 +1519,15 @@ class PCVRHyFormer(nn.Module):
             (self.item_ns_tokenizer, self.item_ns_tokenizer.feature_specs),
         ]:
             for i, (vs, offset, length) in enumerate(specs):
+                vs_int = int(vs)
                 real_idx = tokenizer._emb_index[i]
                 if real_idx == -1:
+                    filtered_count += 1
+                    max_filtered_vocab = max(max_filtered_vocab, vs_int)
                     continue
                 emb = tokenizer.embs[real_idx]
-                if int(vs) > cardinality_threshold:
+                max_reinitable_vocab = max(max_reinitable_vocab, vs_int)
+                if vs_int > cardinality_threshold:
                     nn.init.xavier_normal_(emb.weight.data)
                     emb.weight.data[0, :] = 0
                     reinit_ptrs.add(emb.weight.data_ptr())
@@ -1525,7 +1540,10 @@ class PCVRHyFormer(nn.Module):
             skip_count += 1
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
-                     f"(vocab>{cardinality_threshold}), kept {skip_count}")
+                     f"(vocab>{cardinality_threshold}), kept {skip_count}, "
+                     f"skipped_no_embedding={filtered_count}, "
+                     f"max_reinitable_vocab={max_reinitable_vocab}, "
+                     f"max_skipped_vocab={max_filtered_vocab}")
         return reinit_ptrs
 
     def get_sparse_params(self) -> List[nn.Parameter]:

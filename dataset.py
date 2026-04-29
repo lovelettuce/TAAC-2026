@@ -154,6 +154,7 @@ class PCVRParquetDataset(IterableDataset):
         clip_vocab: bool = True,
         is_training: bool = True,
         neg_keep_prob: float = 1.0,
+        include_metadata: bool = True,
     ) -> None:
         """
         Args:
@@ -174,6 +175,10 @@ class PCVRParquetDataset(IterableDataset):
             neg_keep_prob: probability of keeping each raw negative example.
                 Positive examples are always kept. Use 1.0 to disable
                 downsampling.
+            include_metadata: if True, include ``timestamp`` and ``user_id`` in
+                yielded batches. Training does not consume them after time
+                buckets are built, so get_pcvr_data disables this to avoid
+                needless device copies and Python list handling.
         """
         super().__init__()
 
@@ -198,6 +203,7 @@ class PCVRParquetDataset(IterableDataset):
         self.clip_vocab = clip_vocab
         self.is_training = is_training
         self.neg_keep_prob = neg_keep_prob
+        self.include_metadata = include_metadata
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -221,7 +227,20 @@ class PCVRParquetDataset(IterableDataset):
         # ---- Pre-compute column index lookup ----
         pf = pq.ParquetFile(self._parquet_files[0])
         schema_names = pf.schema_arrow.names
-        self._col_idx = {name: i for i, name in enumerate(schema_names)}
+        source_col_idx = {name: i for i, name in enumerate(schema_names)}
+        required_columns = self._build_read_columns()
+        missing_columns = [c for c in required_columns if c not in source_col_idx]
+        if missing_columns:
+            raise KeyError(
+                "Parquet file is missing required columns: "
+                + ", ".join(missing_columns[:20])
+                + (" ..." if len(missing_columns) > 20 else "")
+            )
+        required_set = set(required_columns)
+        self._read_columns = [name for name in schema_names if name in required_set]
+        # _convert_batch sees RecordBatches containing only self._read_columns,
+        # so all cached indices must be relative to that projected schema.
+        self._col_idx = {name: i for i, name in enumerate(self._read_columns)}
 
         # ---- Pre-allocate numpy buffers ----
         B = batch_size
@@ -230,33 +249,37 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
+        self._buf_seq_ts = {}
+        self._buf_seq_td = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_ts[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
         self._user_int_plan = []  # [(col_idx, dim, offset, vocab_size), ...]
         offset = 0
         for fid, vs, dim in self._user_int_cols:
-            ci = self._col_idx.get(f'user_int_feats_{fid}')
+            ci = self._col_idx[f'user_int_feats_{fid}']
             self._user_int_plan.append((ci, dim, offset, vs))
             offset += dim
 
         self._item_int_plan = []
         offset = 0
         for fid, vs, dim in self._item_int_cols:
-            ci = self._col_idx.get(f'item_int_feats_{fid}')
+            ci = self._col_idx[f'item_int_feats_{fid}']
             self._item_int_plan.append((ci, dim, offset, vs))
             offset += dim
 
         self._user_dense_plan = []
         offset = 0
         for fid, dim in self._user_dense_cols:
-            ci = self._col_idx.get(f'user_dense_feats_{fid}')
+            ci = self._col_idx[f'user_dense_feats_{fid}']
             self._user_dense_plan.append((ci, dim, offset))
             offset += dim
 
@@ -268,10 +291,10 @@ class PCVRParquetDataset(IterableDataset):
             ts_fid = self.ts_fids[domain]
             side_plan = []
             for slot, fid in enumerate(sideinfo_fids):
-                ci = self._col_idx.get(f'{prefix}_{fid}')
+                ci = self._col_idx[f'{prefix}_{fid}']
                 vs = self.seq_vocab_sizes[domain][fid]
                 side_plan.append((ci, slot, vs))
-            ts_ci = self._col_idx.get(f'{prefix}_{ts_fid}') if ts_fid is not None else None
+            ts_ci = self._col_idx[f'{prefix}_{ts_fid}'] if ts_fid is not None else None
             self._seq_plan[domain] = (side_plan, ts_ci)
 
         logging.info(
@@ -340,6 +363,39 @@ class PCVRParquetDataset(IterableDataset):
             # max_len: from seq_max_lens arg; unspecified domains fall back to 256.
             self._seq_maxlen[domain] = seq_max_lens.get(domain, 256)
 
+    def _build_read_columns(self) -> List[str]:
+        """Return the minimal Parquet column projection needed for this dataset."""
+        columns: List[str] = []
+        seen = set()
+
+        def add(name: str) -> None:
+            if name not in seen:
+                seen.add(name)
+                columns.append(name)
+
+        add('timestamp')
+        if self.is_training:
+            add('label_type')
+        if self.include_metadata:
+            add('user_id')
+
+        for fid, _, _ in self._user_int_cols:
+            add(f'user_int_feats_{fid}')
+        for fid, _, _ in self._item_int_cols:
+            add(f'item_int_feats_{fid}')
+        for fid, _ in self._user_dense_cols:
+            add(f'user_dense_feats_{fid}')
+
+        for domain in self.seq_domains:
+            prefix = self._seq_prefix[domain]
+            for fid in self.sideinfo_fids[domain]:
+                add(f'{prefix}_{fid}')
+            ts_fid = self.ts_fids[domain]
+            if ts_fid is not None:
+                add(f'{prefix}_{ts_fid}')
+
+        return columns
+
     def __len__(self) -> int:
         # Ceiling per Row Group; this is an upper bound on the true batch count.
         return sum((n + self.batch_size - 1) // self.batch_size
@@ -352,14 +408,20 @@ class PCVRParquetDataset(IterableDataset):
             rg_list = [rg for i, rg in enumerate(rg_list)
                        if i % worker_info.num_workers == worker_info.id]
 
-        buffer: List[Dict[str, Any]] = []
+        row_groups_by_file: Dict[str, List[int]] = {}
         for file_path, rg_idx, _ in rg_list:
+            row_groups_by_file.setdefault(file_path, []).append(rg_idx)
+
+        buffer: List[Dict[str, Any]] = []
+        for file_path, row_groups in row_groups_by_file.items():
             pf = pq.ParquetFile(file_path)
-            for batch in pf.iter_batches(batch_size=self.batch_size, row_groups=[rg_idx]):
+            for batch in pf.iter_batches(
+                batch_size=self.batch_size,
+                row_groups=row_groups,
+                columns=self._read_columns,
+                use_threads=True,
+            ):
                 batch_dict = self._convert_batch(batch)
-                batch_dict = self._maybe_downsample_negatives(batch_dict)
-                if batch_dict is None:
-                    continue
                 if self.shuffle and self.buffer_batches > 1:
                     buffer.append(batch_dict)
                     if len(buffer) >= self.buffer_batches:
@@ -409,6 +471,38 @@ class PCVRParquetDataset(IterableDataset):
         buffer.clear()
 
     # ---- Helpers ----
+
+    def _maybe_downsample_record_batch(
+        self,
+        batch: "pa.RecordBatch",
+        labels: "npt.NDArray[np.int64]",
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> Tuple["pa.RecordBatch", "npt.NDArray[np.int64]", "npt.NDArray[np.int64]"]:
+        """Downsample negatives before expensive feature padding/conversion."""
+        if self.neg_keep_prob >= 1.0:
+            return batch, labels, timestamps
+
+        total_rows = int(labels.shape[0])
+        if total_rows == 0:
+            return batch, labels, timestamps
+
+        keep_mask = labels > 0
+        neg_idx = np.flatnonzero(~keep_mask)
+        if neg_idx.size > 0:
+            keep_neg = np.random.random(neg_idx.size) < self.neg_keep_prob
+            keep_mask[neg_idx[keep_neg]] = True
+
+        if not keep_mask.any():
+            if neg_idx.size == 0:
+                return batch, labels, timestamps
+            keep_mask[neg_idx[np.random.randint(neg_idx.size)]] = True
+
+        row_idx = np.flatnonzero(keep_mask).astype(np.int64, copy=False)
+        if row_idx.size == total_rows:
+            return batch, labels, timestamps
+
+        take_idx = pa.array(row_idx, type=pa.int64())
+        return batch.take(take_idx), labels[row_idx], timestamps[row_idx]
 
     def _maybe_downsample_negatives(
         self,
@@ -533,11 +627,23 @@ class PCVRParquetDataset(IterableDataset):
             A tuple ``(padded, lengths)`` where ``padded`` has shape
             ``[B, max_len]`` and ``lengths`` has shape ``[B]``.
         """
+        padded = np.zeros((B, max_len), dtype=np.int64)
+        lengths = np.zeros(B, dtype=np.int64)
+        self._fill_varlen_int_column(arrow_col, padded, lengths)
+        return padded, lengths
+
+    def _fill_varlen_int_column(
+        self,
+        arrow_col: "pa.ListArray",
+        out: "npt.NDArray[np.int64]",
+        lengths: Optional["npt.NDArray[np.int64]"] = None,
+    ) -> None:
+        """Fill a pre-allocated ``[B, max_len]`` int buffer from a ListArray."""
         offsets = arrow_col.offsets.to_numpy()
         values = arrow_col.values.to_numpy()
 
-        padded = np.zeros((B, max_len), dtype=np.int64)
-        lengths = np.zeros(B, dtype=np.int64)
+        B, max_len = out.shape
+        out[:] = 0
 
         for i in range(B):
             start, end = int(offsets[i]), int(offsets[i + 1])
@@ -545,11 +651,11 @@ class PCVRParquetDataset(IterableDataset):
             if raw_len <= 0:
                 continue
             use_len = min(raw_len, max_len)
-            padded[i, :use_len] = values[start:start + use_len]
-            lengths[i] = use_len
+            out[i, :use_len] = values[start:start + use_len]
+            if lengths is not None and use_len > lengths[i]:
+                lengths[i] = use_len
 
-        padded[padded <= 0] = 0
-        return padded, lengths
+        out[out <= 0] = 0
 
     # Backwards-compatible alias kept for bench_raw_dataset.py and other
     # external callers that pre-date the rename. New code should call
@@ -563,10 +669,21 @@ class PCVRParquetDataset(IterableDataset):
         B: int,
     ) -> "npt.NDArray[np.float32]":
         """Pad an Arrow ``ListArray<float>`` to shape ``[B, max_dim]``."""
+        padded = np.zeros((B, max_dim), dtype=np.float32)
+        self._fill_varlen_float_column(arrow_col, padded)
+        return padded
+
+    def _fill_varlen_float_column(
+        self,
+        arrow_col: "pa.ListArray",
+        out: "npt.NDArray[np.float32]",
+    ) -> None:
+        """Fill a pre-allocated ``[B, max_dim]`` float buffer from a ListArray."""
         offsets = arrow_col.offsets.to_numpy()
         values = arrow_col.values.to_numpy()
 
-        padded = np.zeros((B, max_dim), dtype=np.float32)
+        B, max_dim = out.shape
+        out[:] = 0
 
         for i in range(B):
             start, end = int(offsets[i]), int(offsets[i + 1])
@@ -574,9 +691,7 @@ class PCVRParquetDataset(IterableDataset):
             if raw_len <= 0:
                 continue
             use_len = min(raw_len, max_dim)
-            padded[i, :use_len] = values[start:start + use_len]
-
-        return padded
+            out[i, :use_len] = values[start:start + use_len]
 
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
@@ -589,7 +704,15 @@ class PCVRParquetDataset(IterableDataset):
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
         else:
             labels = np.zeros(B, dtype=np.int64)
-        user_ids = batch.column(self._col_idx['user_id']).to_pylist()
+
+        batch, labels, timestamps = self._maybe_downsample_record_batch(
+            batch, labels, timestamps)
+        B = batch.num_rows
+
+        user_ids = (
+            batch.column(self._col_idx['user_id']).to_pylist()
+            if self.include_metadata else None
+        )
 
         # ---- user_int: write into pre-allocated buffer ----
         # Note: null -> 0 (via fill_null), -1 -> 0 (via arr<=0); missing values
@@ -610,12 +733,12 @@ class PCVRParquetDataset(IterableDataset):
                     arr[:] = 0
                 user_int[:, offset] = arr
             else:
-                padded, _ = self._pad_varlen_int_column(col, dim, B)
+                padded = user_int[:, offset:offset + dim]
+                self._fill_varlen_int_column(col, padded)
                 if vs > 0:
                     self._record_oob('user_int', ci, padded, vs)
                 else:
                     padded[:] = 0
-                user_int[:, offset:offset + dim] = padded
 
         # ---- item_int ----
         item_int = self._buf_item_int[:B]
@@ -631,20 +754,19 @@ class PCVRParquetDataset(IterableDataset):
                     arr[:] = 0
                 item_int[:, offset] = arr
             else:
-                padded, _ = self._pad_varlen_int_column(col, dim, B)
+                padded = item_int[:, offset:offset + dim]
+                self._fill_varlen_int_column(col, padded)
                 if vs > 0:
                     self._record_oob('item_int', ci, padded, vs)
                 else:
                     padded[:] = 0
-                item_int[:, offset:offset + dim] = padded
 
         # ---- user_dense ----
         user_dense = self._buf_user_dense[:B]
         user_dense[:] = 0
         for ci, dim, offset in self._user_dense_plan:
             col = batch.column(ci)
-            padded = self._pad_varlen_float_column(col, dim, B)
-            user_dense[:, offset:offset + dim] = padded
+            self._fill_varlen_float_column(col, user_dense[:, offset:offset + dim])
 
         result = {
             'user_int_feats': torch.from_numpy(user_int.copy()),
@@ -652,10 +774,11 @@ class PCVRParquetDataset(IterableDataset):
             'item_int_feats': torch.from_numpy(item_int.copy()),
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
-            'timestamp': torch.from_numpy(timestamps),
-            'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }
+        if self.include_metadata:
+            result['timestamp'] = torch.from_numpy(timestamps)
+            result['user_id'] = user_ids
 
         # ---- Sequence features: fused padding directly into the 3D buffer ----
         for domain in self.seq_domains:
@@ -708,37 +831,23 @@ class PCVRParquetDataset(IterableDataset):
             time_bucket[:] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
-                ts_offs = ts_col.offsets.to_numpy()
-                ts_vals = ts_col.values.to_numpy()
-                # Pad timestamps into shape (B, max_len).
-                ts_padded = np.zeros((B, max_len), dtype=np.int64)
-                for i in range(B):
-                    s = int(ts_offs[i])
-                    e = int(ts_offs[i + 1])
-                    rl = e - s
-                    if rl <= 0:
-                        continue
-                    ul = min(rl, max_len)
-                    ts_padded[i, :ul] = ts_vals[s:s + ul]
+                ts_padded = self._buf_seq_ts[domain][:B]
+                self._fill_varlen_int_column(ts_col, ts_padded)
 
-                ts_expanded = timestamps.reshape(-1, 1)
-                time_diff = np.maximum(ts_expanded - ts_padded, 0)
-                # np.searchsorted returns values in [0, len(BUCKET_BOUNDARIES)].
-                # After +1 the nominal range is [1, len(BUCKET_BOUNDARIES)+1];
-                # the upper bound only appears when time_diff exceeds the
-                # largest boundary (~1 year) and would index past
-                # nn.Embedding(NUM_TIME_BUCKETS=len(BUCKET_BOUNDARIES)+1).
-                # Clip raw result to [0, len(BUCKET_BOUNDARIES)-1] so the final
-                # bucket id (after +1) stays within [1, len(BUCKET_BOUNDARIES)]
-                # and is always a valid Embedding index. Time-diffs beyond the
-                # largest boundary collapse into the last bucket.
-                raw_buckets = np.clip(
-                    np.searchsorted(BUCKET_BOUNDARIES, time_diff.ravel()),
-                    0, len(BUCKET_BOUNDARIES) - 1,
+                time_diff = self._buf_seq_td[domain][:B]
+                np.subtract(timestamps.reshape(-1, 1), ts_padded, out=time_diff)
+                np.maximum(time_diff, 0, out=time_diff)
+                # np.searchsorted can return len(boundaries) for very large
+                # deltas; clip before +1 so ids stay inside the embedding.
+                raw_buckets = np.searchsorted(
+                    BUCKET_BOUNDARIES, time_diff.ravel())
+                np.clip(
+                    raw_buckets, 0, len(BUCKET_BOUNDARIES) - 1,
+                    out=raw_buckets,
                 )
-                buckets = raw_buckets.reshape(B, max_len) + 1
-                buckets[ts_padded == 0] = 0
-                time_bucket[:] = buckets
+                time_bucket[:] = raw_buckets.reshape(B, max_len)
+                time_bucket += 1
+                time_bucket[ts_padded == 0] = 0
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
 
@@ -752,7 +861,9 @@ def get_pcvr_data(
     valid_ratio: float = 0.1,
     train_ratio: float = 1.0,
     num_workers: int = 16,
+    valid_num_workers: Optional[int] = None,
     buffer_batches: int = 20,
+    prefetch_factor: int = 2,
     shuffle_train: bool = True,
     seed: int = 42,
     clip_vocab: bool = True,
@@ -780,6 +891,10 @@ def get_pcvr_data(
     if not 0.0 < neg_keep_prob <= 1.0:
         raise ValueError(
             f"neg_keep_prob must be in (0, 1], got {neg_keep_prob}")
+    if valid_num_workers is None:
+        valid_num_workers = min(4, max(0, num_workers))
+    valid_num_workers = max(0, int(valid_num_workers))
+    prefetch_factor = max(1, int(prefetch_factor))
 
     import glob as _glob
     pq_files = sorted(_glob.glob(os.path.join(data_dir, '*.parquet')))
@@ -818,13 +933,14 @@ def get_pcvr_data(
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
         neg_keep_prob=neg_keep_prob,
+        include_metadata=False,
     )
 
     use_cuda = torch.cuda.is_available()
     _train_kw = {}
     if num_workers > 0:
         _train_kw['persistent_workers'] = True
-        _train_kw['prefetch_factor'] = 2
+        _train_kw['prefetch_factor'] = prefetch_factor
 
     train_loader = DataLoader(
         train_dataset, batch_size=None,
@@ -841,13 +957,20 @@ def get_pcvr_data(
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
         neg_keep_prob=1.0,
+        include_metadata=False,
     )
+    _valid_kw = {}
+    if valid_num_workers > 0:
+        _valid_kw['persistent_workers'] = True
+        _valid_kw['prefetch_factor'] = prefetch_factor
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,
-        num_workers=0, pin_memory=use_cuda,
+        num_workers=valid_num_workers, pin_memory=use_cuda, **_valid_kw,
     )
 
     logging.info(f"Parquet train: {train_rows} rows, valid: {valid_rows} rows, "
-                 f"batch_size={batch_size}, buffer_batches={buffer_batches}")
+                 f"batch_size={batch_size}, buffer_batches={buffer_batches}, "
+                 f"num_workers={num_workers}, valid_num_workers={valid_num_workers}, "
+                 f"prefetch_factor={prefetch_factor}")
 
     return train_loader, valid_loader, train_dataset

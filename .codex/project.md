@@ -24,18 +24,22 @@
 4. `demo_1000.parquet` 是扁平列布局，所有特征都是 top-level columns，不是嵌套 struct。
 5. README 与 PyArrow 元数据核对结果：1000 行、120 列、约 39 MB、1 个 row group。
 6. 前 5 个基础列均无 null：`user_id`、`item_id`、`label_type`、`label_time`、`timestamp`。
-
-## 数据列结构
-1. ID & Label：5 列，类型为 `int64` / `int32`。
-2. User Int Features：46 列，包含 35 个 scalar `int64` 与 11 个 `list<int64>`。
-3. User Dense Features：10 列，均为 `list<float>`。
-4. Item Int Features：14 列，包含 13 个 scalar `int64` 与 1 个 `list<int64>`。
-5. Domain Sequence Features：45 列，均为 `list<int64>`，来自 4 个行为域：
-   - `domain_a_seq_{38-46}`：9 列
-   - `domain_b_seq_{67-79, 88}`：14 列
-   - `domain_c_seq_{27-37, 47}`：12 列
-   - `domain_d_seq_{17-26}`：10 列
-6. 当 `user_int_feats_{fid}` 和 `user_dense_feats_{fid}` 共享同一个 fid 时，它们共同描述同一实体或信号。
+7. 每一行表示一条 user-item interaction record，即推荐/排序任务中的一个监督样本：某个 `user_id` 在样本时间 `timestamp` 下，面对某个 `item_id`，对应一个原始标签 `label_type` 和标签时间 `label_time`。
+8. 每行不是“一个用户”、不是“一个物品”，也不是“一个历史行为事件”；它是一条用户-物品样本，同时携带该样本需要的用户特征、物品特征和该用户在多个行为域中的历史序列特征。
+9. `label_type` 是原始标签类型，当前 `dataset.py` 将 `label_type == 2` 映射为二分类正样本，其余映射为负样本。
+10. `timestamp` 是当前样本时间；序列中的时间戳列用于和该时间做差，生成 time bucket。
+11. 同一个 domain 内的多个 `domain_*_seq_*` 列按位置对齐：第 `j` 个位置上的各列值共同描述该 domain 中第 `j` 个历史行为事件的不同字段。
+12. 数据列结构：
+   - ID & Label：5 列，类型为 `int64` / `int32`。
+   - User Int Features：46 列，包含 35 个 scalar `int64` 与 11 个 `list<int64>`。
+   - User Dense Features：10 列，均为 `list<float>`。
+   - Item Int Features：14 列，包含 13 个 scalar `int64` 与 1 个 `list<int64>`。
+   - Domain Sequence Features：45 列，均为 `list<int64>`，来自 4 个行为域：
+     - `domain_a_seq_{38-46}`：9 列
+     - `domain_b_seq_{67-79, 88}`：14 列
+     - `domain_c_seq_{27-37, 47}`：12 列
+     - `domain_d_seq_{17-26}`：10 列
+13. 当 `user_int_feats_{fid}` 和 `user_dense_feats_{fid}` 共享同一个 fid 时，它们共同描述同一实体或信号。
 
 ## 代码结构
 1. `dataset.py`：
