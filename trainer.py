@@ -47,6 +47,7 @@ class PCVRHyFormerRankingTrainer:
         save_dir: str,
         early_stopping: EarlyStopping,
         loss_type: str = 'bce',
+        neg_keep_prob: float = 1.0,
         focal_alpha: float = 0.1,
         focal_gamma: float = 2.0,
         sparse_lr: float = 0.05,
@@ -105,6 +106,10 @@ class PCVRHyFormerRankingTrainer:
         self.save_dir: str = save_dir
         self.early_stopping: EarlyStopping = early_stopping
         self.loss_type: str = loss_type
+        self.neg_keep_prob: float = float(neg_keep_prob)
+        if not 0.0 < self.neg_keep_prob <= 1.0:
+            raise ValueError(
+                f"neg_keep_prob must be in (0, 1], got {self.neg_keep_prob}")
         self.focal_alpha: float = focal_alpha
         self.focal_gamma: float = focal_gamma
         self.reinit_sparse_after_epoch: int = reinit_sparse_after_epoch
@@ -130,6 +135,7 @@ class PCVRHyFormerRankingTrainer:
         self.grad_clip_params = [p for p in self.model.parameters() if p.requires_grad]
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
+                     f"neg_keep_prob={self.neg_keep_prob}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
         logging.info(
@@ -475,6 +481,13 @@ class PCVRHyFormerRankingTrainer:
             if self.loss_type == 'focal':
                 loss = sigmoid_focal_loss(
                     logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            elif self.neg_keep_prob < 1.0:
+                bce = F.binary_cross_entropy_with_logits(
+                    logits, label, reduction='none')
+                weights = torch.ones_like(label)
+                weights = torch.where(
+                    label > 0.5, weights, weights / self.neg_keep_prob)
+                loss = (bce * weights).sum() / weights.sum().clamp_min(1.0)
             else:
                 loss = F.binary_cross_entropy_with_logits(logits, label)
 
