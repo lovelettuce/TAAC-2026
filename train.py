@@ -289,6 +289,9 @@ def main() -> None:
         seq_max_lens=seq_max_lens,
         neg_keep_prob=args.neg_keep_prob,
     )
+    effective_neg_keep_prob = float(pcvr_dataset.neg_keep_prob)
+    train_config = vars(args).copy()
+    train_config['neg_keep_prob'] = effective_neg_keep_prob
 
     # ---- NS groups ----
     if args.ns_groups_json and os.path.exists(args.ns_groups_json):
@@ -377,6 +380,7 @@ def main() -> None:
         save_dir=args.ckpt_dir,
         early_stopping=early_stopping,
         loss_type=args.loss_type,
+        neg_keep_prob=effective_neg_keep_prob,
         focal_alpha=args.focal_alpha,
         focal_gamma=args.focal_gamma,
         sparse_lr=args.sparse_lr,
@@ -388,7 +392,7 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
-        train_config=vars(args),
+        train_config=train_config,
         log_every_n_steps=args.log_every_n_steps,
         grad_clip_norm=args.grad_clip_norm,
         grad_clip_every_n_steps=args.grad_clip_every_n_steps,
