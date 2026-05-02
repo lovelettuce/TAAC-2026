@@ -66,6 +66,7 @@ class PCVRHyFormerRankingTrainer:
         empty_cache_after_eval: bool = False,
         use_amp: bool = False,
         amp_dtype: str = 'fp16',
+        warmup_steps: int = 0,
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -116,6 +117,9 @@ class PCVRHyFormerRankingTrainer:
         self.reinit_cardinality_threshold: int = reinit_cardinality_threshold
         self.sparse_lr: float = sparse_lr
         self.sparse_weight_decay: float = sparse_weight_decay
+        self.base_lr: float = lr
+        self.base_sparse_lr: float = sparse_lr
+        self.warmup_steps: int = max(0, int(warmup_steps))
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
@@ -138,6 +142,12 @@ class PCVRHyFormerRankingTrainer:
                      f"neg_keep_prob={self.neg_keep_prob}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+        if self.warmup_steps > 0:
+            logging.info(
+                f"Learning-rate warmup enabled: warmup_steps={self.warmup_steps}, "
+                f"dense_base_lr={self.base_lr}, sparse_base_lr={self.base_sparse_lr}")
+        else:
+            logging.info("Learning-rate warmup disabled")
         logging.info(
             f"Trainer speed options: amp={self.use_amp}, amp_dtype={amp_dtype}, "
             f"log_every_n_steps={self.log_every_n_steps}, "
@@ -253,6 +263,19 @@ class PCVRHyFormerRankingTrainer:
         if self.use_amp:
             return torch.cuda.amp.autocast(dtype=self.amp_dtype)
         return nullcontext()
+
+    def _apply_lr_warmup(self, total_step: int) -> None:
+        """Apply linear learning-rate warmup for the current optimizer step."""
+        if self.warmup_steps <= 0:
+            return
+
+        scale = min(1.0, float(total_step) / float(self.warmup_steps))
+        for group in self.dense_optimizer.param_groups:
+            group['lr'] = self.base_lr * scale
+
+        if self.sparse_optimizer is not None:
+            for group in self.sparse_optimizer.param_groups:
+                group['lr'] = self.base_sparse_lr * scale
 
     def _handle_validation_result(
         self,
@@ -472,6 +495,8 @@ class PCVRHyFormerRankingTrainer:
         self.dense_optimizer.zero_grad(set_to_none=True)
         if self.sparse_optimizer is not None:
             self.sparse_optimizer.zero_grad(set_to_none=True)
+
+        self._apply_lr_warmup(total_step)
 
         model_input = self._make_model_input(device_batch)
         with self._autocast_context():

@@ -56,6 +56,9 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
+    parser.add_argument('--warmup_steps', type=int, default=0,
+                        help='Number of optimizer steps for linear learning-rate '
+                             'warmup (0 = disabled)')
     parser.add_argument('--num_epochs', type=int, default=999,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
@@ -375,6 +378,7 @@ def main() -> None:
         train_loader=train_loader,
         valid_loader=valid_loader,
         lr=args.lr,
+        warmup_steps=args.warmup_steps,
         num_epochs=args.num_epochs,
         device=args.device,
         save_dir=args.ckpt_dir,
