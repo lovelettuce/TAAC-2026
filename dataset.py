@@ -16,9 +16,11 @@ import logging
 import random
 import json
 import gc
+from datetime import datetime, timezone
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 import torch.multiprocessing
@@ -106,6 +108,8 @@ class FeatureSchema:
 # out of shared memory when many DataLoader workers are active.
 torch.multiprocessing.set_sharing_strategy('file_system')
 
+_LOGGED_SCHEMA_TS_FID_PATHS: set[str] = set()
+
 # Time-delta bucket boundaries (64 edges -> 65 buckets: 0=padding, 1..64).
 BUCKET_BOUNDARIES = np.array([
     5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
@@ -131,6 +135,327 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+# Sample-level timestamp cyclic dense features. Built from UTC Unix seconds
+# only; ``label_time`` is intentionally not used. Output dim is fixed at 8.
+TIMESTAMP_DENSE_FEATURE_ID = -1000
+TIMESTAMP_DENSE_DIM = 8
+
+# Exposure-anchored sequence timestamp dense features. For each behavioral
+# domain, the dataset appends:
+#   1) log1p counts in these lookback windows;
+#   2) log1p exponential-decay activity for these tau values.
+SEQ_TIME_WINDOW_SECONDS = np.array([
+    30 * 60,
+    60 * 60,
+    6 * 60 * 60,
+    24 * 60 * 60,
+    7 * 24 * 60 * 60,
+    30 * 24 * 60 * 60,
+], dtype=np.int64)
+SEQ_TIME_DECAY_TAU_SECONDS = np.array([
+    60 * 60,
+    24 * 60 * 60,
+    7 * 24 * 60 * 60,
+    30 * 24 * 60 * 60,
+], dtype=np.float32)
+SEQ_TIME_HISTORY_FEATURE_ID_BASE = -1100
+SEQ_TIME_HISTORY_DIM_PER_DOMAIN = (
+    len(SEQ_TIME_WINDOW_SECONDS) + len(SEQ_TIME_DECAY_TAU_SECONDS)
+)
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment flag."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {'0', 'false', 'no', 'off', ''}
+
+
+def _dataset_info_columns() -> Tuple[str, ...]:
+    """Columns whose min/max values should be logged for hidden datasets."""
+    raw = os.environ.get('DATASET_INFO_COLUMNS', 'timestamp')
+    return tuple(col.strip() for col in raw.split(',') if col.strip())
+
+
+def _to_optional_int(value: Any) -> Optional[int]:
+    """Convert Arrow/Python scalar values to ``int`` when possible."""
+    if value is None:
+        return None
+    if hasattr(value, 'as_py'):
+        value = value.as_py()
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _merge_min_max(
+    cur_min: Optional[int],
+    cur_max: Optional[int],
+    new_min: Optional[int],
+    new_max: Optional[int],
+) -> Tuple[Optional[int], Optional[int]]:
+    """Merge two optional integer min/max pairs."""
+    if new_min is None or new_max is None:
+        return cur_min, cur_max
+    if cur_min is None or cur_max is None:
+        return new_min, new_max
+    return min(cur_min, new_min), max(cur_max, new_max)
+
+
+def _format_unix_seconds(value: Optional[int]) -> str:
+    """Format Unix seconds as both raw integer and UTC datetime."""
+    if value is None:
+        return 'N/A'
+    try:
+        dt = datetime.fromtimestamp(value, tz=timezone.utc)
+        return f"{value} ({dt:%Y-%m-%d %H:%M:%S UTC})"
+    except (OverflowError, OSError, ValueError):
+        return str(value)
+
+
+def _row_groups_by_file(
+    rg_info: List[Tuple[str, int, int]],
+) -> Dict[str, List[int]]:
+    """Group row-group indices by parquet file path."""
+    grouped: Dict[str, List[int]] = {}
+    for file_path, rg_idx, _ in rg_info:
+        grouped.setdefault(file_path, []).append(rg_idx)
+    return grouped
+
+
+def _metadata_min_max(
+    rg_info: List[Tuple[str, int, int]],
+    column_name: str,
+) -> Tuple[Optional[int], Optional[int], str]:
+    """Get column min/max from Parquet footer statistics when complete."""
+    if not rg_info:
+        return None, None, 'empty'
+
+    min_value: Optional[int] = None
+    max_value: Optional[int] = None
+    for file_path, row_groups in _row_groups_by_file(rg_info).items():
+        pf = pq.ParquetFile(file_path)
+        schema_names = pf.schema_arrow.names
+        if column_name not in schema_names:
+            return None, None, 'missing'
+        col_idx = schema_names.index(column_name)
+        for rg_idx in row_groups:
+            col_meta = pf.metadata.row_group(rg_idx).column(col_idx)
+            stats = col_meta.statistics
+            if stats is None or not stats.has_min_max:
+                return min_value, max_value, 'incomplete_metadata'
+            rg_min = _to_optional_int(stats.min)
+            rg_max = _to_optional_int(stats.max)
+            if rg_min is None or rg_max is None:
+                return min_value, max_value, 'incomplete_metadata'
+            min_value, max_value = _merge_min_max(
+                min_value, max_value, rg_min, rg_max)
+
+    return min_value, max_value, 'metadata'
+
+
+def _scanned_min_max(
+    rg_info: List[Tuple[str, int, int]],
+    column_name: str,
+) -> Tuple[Optional[int], Optional[int], str]:
+    """Read only one scalar column and compute min/max as a fallback."""
+    if not rg_info:
+        return None, None, 'empty'
+
+    min_value: Optional[int] = None
+    max_value: Optional[int] = None
+    for file_path, row_groups in _row_groups_by_file(rg_info).items():
+        pf = pq.ParquetFile(file_path)
+        if column_name not in pf.schema_arrow.names:
+            return None, None, 'missing'
+        for batch in pf.iter_batches(
+            batch_size=1_000_000,
+            row_groups=row_groups,
+            columns=[column_name],
+            use_threads=True,
+        ):
+            summary = pc.min_max(batch.column(0)).as_py()
+            batch_min = _to_optional_int(summary.get('min'))
+            batch_max = _to_optional_int(summary.get('max'))
+            min_value, max_value = _merge_min_max(
+                min_value, max_value, batch_min, batch_max)
+
+    return min_value, max_value, 'scan'
+
+
+def _column_min_max(
+    rg_info: List[Tuple[str, int, int]],
+    column_name: str,
+) -> Tuple[Optional[int], Optional[int], str]:
+    """Return ``(min, max, source)`` for one Parquet scalar column."""
+    min_value, max_value, source = _metadata_min_max(rg_info, column_name)
+    if source in {'metadata', 'missing', 'empty'}:
+        return min_value, max_value, source
+
+    if _env_flag('DATASET_INFO_SCAN_FALLBACK', default=False):
+        return _scanned_min_max(rg_info, column_name)
+    return min_value, max_value, source
+
+
+def log_parquet_dataset_info(
+    split_name: str,
+    rg_info: List[Tuple[str, int, int]],
+    columns: Optional[Tuple[str, ...]] = None,
+) -> None:
+    """Log aggregate information for hidden parquet datasets.
+
+    The function is intentionally aggregate-only: it does not print raw rows,
+    user ids, item ids, or feature values. By default it logs only the
+    ``timestamp`` min/max. Add columns with ``DATASET_INFO_COLUMNS`` if needed,
+    for example ``DATASET_INFO_COLUMNS=timestamp,label_time``.
+    """
+    if columns is None:
+        columns = _dataset_info_columns()
+
+    num_rows = sum(n for _, _, n in rg_info)
+    num_files = len({f for f, _, _ in rg_info})
+    logging.info(
+        "Dataset info [%s]: files=%d, row_groups=%d, rows=%d",
+        split_name, num_files, len(rg_info), num_rows)
+
+    for column_name in columns:
+        min_value, max_value, source = _column_min_max(rg_info, column_name)
+        if source == 'missing':
+            logging.info(
+                "Dataset info [%s]: column=%s not found",
+                split_name, column_name)
+        elif min_value is None or max_value is None:
+            logging.info(
+                "Dataset info [%s]: column=%s min/max unavailable "
+                "(source=%s; set DATASET_INFO_SCAN_FALLBACK=1 to scan the "
+                "single column if Parquet metadata has no statistics)",
+                split_name, column_name, source)
+        else:
+            logging.info(
+                "Dataset info [%s]: column=%s min=%s, max=%s, source=%s",
+                split_name,
+                column_name,
+                _format_unix_seconds(min_value),
+                _format_unix_seconds(max_value),
+                source,
+            )
+
+
+def _log_schema_ts_fids(
+    schema_path: str,
+    ts_fids: Dict[str, Optional[int]],
+) -> None:
+    """Log sequence timestamp fid settings parsed from schema.json once."""
+    abs_schema_path = os.path.abspath(schema_path)
+    if abs_schema_path in _LOGGED_SCHEMA_TS_FID_PATHS:
+        return
+    _LOGGED_SCHEMA_TS_FID_PATHS.add(abs_schema_path)
+
+    expected_domains = ('seq_a', 'seq_b', 'seq_c', 'seq_d')
+    parts = [
+        f"{domain}.ts_fid={ts_fids.get(domain, 'MISSING')}"
+        for domain in expected_domains
+    ]
+    logging.info(
+        "Schema seq ts_fid from %s: %s",
+        schema_path,
+        ", ".join(parts),
+    )
+
+
+def _build_timestamp_dense_features(
+    timestamps: "npt.NDArray[np.int64]",
+) -> "npt.NDArray[np.float32]":
+    """Build UTC cyclic dense features from sample-level ``timestamp``.
+
+    Args:
+        timestamps: Unix-second timestamps with shape ``[B]``.
+
+    Returns:
+        A float32 array with shape ``[B, 8]``:
+        minute_of_day sin/cos, day_of_week sin/cos, hour sin/cos,
+        is_weekend, is_work_hour.
+    """
+    seconds = timestamps.astype(np.int64, copy=False)
+    seconds_in_day = seconds % 86400
+    hour = seconds_in_day // 3600
+    minute = (seconds_in_day % 3600) // 60
+    minute_of_day = hour * 60 + minute
+
+    # Unix epoch 1970-01-01 is Thursday. With Monday=0, Thursday=3.
+    day_index = seconds // 86400
+    day_of_week = (day_index + 3) % 7
+
+    minute_angle = 2.0 * np.pi * minute_of_day / 1440.0
+    dow_angle = 2.0 * np.pi * day_of_week / 7.0
+    hour_angle = 2.0 * np.pi * hour / 24.0
+
+    is_weekend = (day_of_week >= 5).astype(np.float32)
+    is_work_hour = (
+        (hour >= 9) & (hour < 18) & (day_of_week < 5)
+    ).astype(np.float32)
+
+    return np.stack(
+        [
+            np.sin(minute_angle),
+            np.cos(minute_angle),
+            np.sin(dow_angle),
+            np.cos(dow_angle),
+            np.sin(hour_angle),
+            np.cos(hour_angle),
+            is_weekend,
+            is_work_hour,
+        ],
+        axis=1,
+    ).astype(np.float32)
+
+
+def _fill_seq_time_history_dense_features(
+    arrow_col: "pa.ListArray",
+    timestamps: "npt.NDArray[np.int64]",
+    out: "npt.NDArray[np.float32]",
+) -> None:
+    """Fill exposure-anchored activity features from one sequence ts column.
+
+    The computation uses the full raw timestamp list for each row instead of
+    the truncated sequence length used by the sequence encoder. Only events
+    with ``0 <= exposure_ts - event_ts`` contribute.
+    """
+    offsets = arrow_col.offsets.to_numpy()
+    raw_values = arrow_col.values
+    if raw_values.null_count:
+        raw_values = pc.fill_null(raw_values, 0)
+    values = raw_values.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+
+    out[:] = 0.0
+    n_windows = len(SEQ_TIME_WINDOW_SECONDS)
+
+    for i in range(timestamps.shape[0]):
+        start = int(offsets[i])
+        end = int(offsets[i + 1])
+        if end <= start:
+            continue
+
+        seq_ts = values[start:end]
+        valid = seq_ts > 0
+        if not valid.any():
+            continue
+
+        deltas = int(timestamps[i]) - seq_ts[valid]
+        deltas = deltas[deltas >= 0]
+        if deltas.size == 0:
+            continue
+
+        counts = (deltas[:, None] <= SEQ_TIME_WINDOW_SECONDS).sum(axis=0)
+        out[i, :n_windows] = np.log1p(counts).astype(np.float32)
+
+        deltas_f = deltas.astype(np.float32, copy=False)
+        for j, tau in enumerate(SEQ_TIME_DECAY_TAU_SECONDS):
+            decay_sum = np.exp(-deltas_f / tau).sum(dtype=np.float32)
+            out[i, n_windows + j] = np.log1p(decay_sum)
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -155,6 +480,8 @@ class PCVRParquetDataset(IterableDataset):
         is_training: bool = True,
         neg_keep_prob: float = 1.0,
         include_metadata: bool = True,
+        dataset_info_name: str = 'dataset',
+        log_dataset_info: Optional[bool] = None,
     ) -> None:
         """
         Args:
@@ -179,6 +506,10 @@ class PCVRParquetDataset(IterableDataset):
                 yielded batches. Training does not consume them after time
                 buckets are built, so get_pcvr_data disables this to avoid
                 needless device copies and Python list handling.
+            dataset_info_name: split/name used in aggregate dataset-info logs
+                when ``log_dataset_info`` is enabled.
+            log_dataset_info: if True, log aggregate dataset metadata for this
+                Dataset instance. ``None`` follows ``LOG_DATASET_INFO``.
         """
         super().__init__()
 
@@ -204,6 +535,8 @@ class PCVRParquetDataset(IterableDataset):
         self.is_training = is_training
         self.neg_keep_prob = neg_keep_prob
         self.include_metadata = include_metadata
+        self.timestamp_dense_dim = TIMESTAMP_DENSE_DIM
+        self.seq_time_history_dim_per_domain = SEQ_TIME_HISTORY_DIM_PER_DOMAIN
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -220,6 +553,10 @@ class PCVRParquetDataset(IterableDataset):
             self._rg_list = self._rg_list[start:end]
 
         self.num_rows = sum(r[2] for r in self._rg_list)
+        if log_dataset_info is None:
+            log_dataset_info = _env_flag('LOG_DATASET_INFO', default=True)
+        if log_dataset_info:
+            log_parquet_dataset_info(dataset_info_name, self._rg_list)
 
         # Load schema.json.
         self._load_schema(schema_path, seq_max_lens or {})
@@ -329,6 +666,9 @@ class PCVRParquetDataset(IterableDataset):
         self.user_dense_schema: FeatureSchema = FeatureSchema()
         for fid, dim in self._user_dense_cols:
             self.user_dense_schema.add(fid, dim)
+        self._timestamp_dense_offset = self.user_dense_schema.total_dim
+        self.user_dense_schema.add(
+            TIMESTAMP_DENSE_FEATURE_ID, self.timestamp_dense_dim)
 
         # ---- item_dense (empty) ----
         self.item_dense_schema: FeatureSchema = FeatureSchema()
@@ -343,6 +683,7 @@ class PCVRParquetDataset(IterableDataset):
         self.sideinfo_fids: Dict[str, List[int]] = {}
         self._seq_prefix: Dict[str, str] = {}
         self._seq_maxlen: Dict[str, int] = {}
+        self._seq_time_history_offsets: Dict[str, int] = {}
 
         for domain in self.seq_domains:
             cfg = self._seq_cfg[domain]
@@ -362,6 +703,14 @@ class PCVRParquetDataset(IterableDataset):
 
             # max_len: from seq_max_lens arg; unspecified domains fall back to 256.
             self._seq_maxlen[domain] = seq_max_lens.get(domain, 256)
+
+            self._seq_time_history_offsets[domain] = self.user_dense_schema.total_dim
+            seq_feature_id = SEQ_TIME_HISTORY_FEATURE_ID_BASE - len(
+                self._seq_time_history_offsets) + 1
+            self.user_dense_schema.add(
+                seq_feature_id, self.seq_time_history_dim_per_domain)
+
+        _log_schema_ts_fids(schema_path, self.ts_fids)
 
     def _build_read_columns(self) -> List[str]:
         """Return the minimal Parquet column projection needed for this dataset."""
@@ -767,10 +1116,13 @@ class PCVRParquetDataset(IterableDataset):
         for ci, dim, offset in self._user_dense_plan:
             col = batch.column(ci)
             self._fill_varlen_float_column(col, user_dense[:, offset:offset + dim])
+        ts_end = self._timestamp_dense_offset + self.timestamp_dense_dim
+        user_dense[:, self._timestamp_dense_offset:ts_end] = (
+            _build_timestamp_dense_features(timestamps)
+        )
 
         result = {
             'user_int_feats': torch.from_numpy(user_int.copy()),
-            'user_dense_feats': torch.from_numpy(user_dense.copy()),
             'item_int_feats': torch.from_numpy(item_int.copy()),
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
@@ -831,6 +1183,14 @@ class PCVRParquetDataset(IterableDataset):
             time_bucket[:] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
+                history_offset = self._seq_time_history_offsets[domain]
+                history_end = history_offset + self.seq_time_history_dim_per_domain
+                _fill_seq_time_history_dense_features(
+                    ts_col,
+                    timestamps,
+                    user_dense[:, history_offset:history_end],
+                )
+
                 ts_padded = self._buf_seq_ts[domain][:B]
                 self._fill_varlen_int_column(ts_col, ts_padded)
 
@@ -850,6 +1210,8 @@ class PCVRParquetDataset(IterableDataset):
                 time_bucket[ts_padded == 0] = 0
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+
+        result['user_dense_feats'] = torch.from_numpy(user_dense.copy())
 
         return result
 
@@ -917,6 +1279,12 @@ def get_pcvr_data(
     train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
     valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
 
+    if _env_flag('LOG_DATASET_INFO', default=True):
+        info_columns = _dataset_info_columns()
+        log_parquet_dataset_info('all', rg_info, info_columns)
+        log_parquet_dataset_info('train', rg_info[:n_train_rgs], info_columns)
+        log_parquet_dataset_info('valid', rg_info[n_train_rgs:], info_columns)
+
     logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
                  f"{n_valid_rgs} valid ({valid_rows} rows)")
     logging.info(
@@ -934,6 +1302,7 @@ def get_pcvr_data(
         clip_vocab=clip_vocab,
         neg_keep_prob=neg_keep_prob,
         include_metadata=False,
+        log_dataset_info=False,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -958,6 +1327,7 @@ def get_pcvr_data(
         clip_vocab=clip_vocab,
         neg_keep_prob=1.0,
         include_metadata=False,
+        log_dataset_info=False,
     )
     _valid_kw = {}
     if valid_num_workers > 0:
