@@ -27,12 +27,6 @@ import torch.multiprocessing
 from torch.utils.data import IterableDataset, DataLoader
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from utils import (
-    _day_of_week_from_seconds,
-    _is_work_hour_from_seconds,
-    _minute_of_day_from_seconds,
-)
-
 # numpy.typing is available since numpy >= 1.20; on older numpy fall back to a
 # no-op shim so that forward-referenced annotations like ``npt.NDArray[np.int64]``
 # keep working as plain strings without raising at import time.
@@ -168,6 +162,33 @@ SEQ_TIME_HISTORY_FEATURE_ID_BASE = -1100
 SEQ_TIME_HISTORY_DIM_PER_DOMAIN = (
     2 + len(SEQ_TIME_WINDOW_SECONDS) + len(SEQ_TIME_DECAY_TAU_SECONDS) + 4
 )
+
+
+def _minute_of_day_from_seconds(seconds: np.ndarray) -> np.ndarray:
+    """Return UTC minute-of-day values for Unix-second timestamps."""
+    seconds_in_day = seconds % 86400
+    return seconds_in_day // 60
+
+
+def _day_of_week_from_seconds(seconds: np.ndarray) -> np.ndarray:
+    """Return UTC day-of-week values for Unix-second timestamps.
+
+    Monday is 0 and Sunday is 6.
+    """
+    # Unix epoch 1970-01-01 is Thursday. With Monday=0, Thursday=3.
+    return ((seconds // 86400) + 3) % 7
+
+
+def _is_work_hour_from_seconds(
+    seconds: np.ndarray,
+    day_of_week: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Return a UTC work-hour mask for Unix-second timestamps."""
+    seconds_in_day = seconds % 86400
+    hour = seconds_in_day // 3600
+    if day_of_week is None:
+        day_of_week = _day_of_week_from_seconds(seconds)
+    return (hour >= 9) & (hour < 18) & (day_of_week < 5)
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
