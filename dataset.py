@@ -27,6 +27,12 @@ import torch.multiprocessing
 from torch.utils.data import IterableDataset, DataLoader
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from utils import (
+    _day_of_week_from_seconds,
+    _is_work_hour_from_seconds,
+    _minute_of_day_from_seconds,
+)
+
 # numpy.typing is available since numpy >= 1.20; on older numpy fall back to a
 # no-op shim so that forward-referenced annotations like ``npt.NDArray[np.int64]``
 # keep working as plain strings without raising at import time.
@@ -135,15 +141,14 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
-# Sample-level timestamp cyclic dense features. Built from UTC Unix seconds
-# only; ``label_time`` is intentionally not used. Output dim is fixed at 8.
-TIMESTAMP_DENSE_FEATURE_ID = -1000
-TIMESTAMP_DENSE_DIM = 8
-
 # Exposure-anchored sequence timestamp dense features. For each behavioral
 # domain, the dataset appends:
-#   1) log1p counts in these lookback windows;
-#   2) log1p exponential-decay activity for these tau values.
+#   1) history presence and log1p history length;
+#   2) log1p counts in these lookback windows;
+#   3) log1p exponential-decay activity for these tau values;
+#   4) exposure-vs-history active-time matching features.
+EXPOSURE_TIME_FEATURE_ID = -1000
+EXPOSURE_TIME_DENSE_DIM = 6
 SEQ_TIME_WINDOW_SECONDS = np.array([
     30 * 60,
     60 * 60,
@@ -151,16 +156,17 @@ SEQ_TIME_WINDOW_SECONDS = np.array([
     24 * 60 * 60,
     7 * 24 * 60 * 60,
     30 * 24 * 60 * 60,
+    60 * 24 * 60 * 60,
 ], dtype=np.int64)
 SEQ_TIME_DECAY_TAU_SECONDS = np.array([
-    60 * 60,
     24 * 60 * 60,
     7 * 24 * 60 * 60,
     30 * 24 * 60 * 60,
 ], dtype=np.float32)
+SEQ_TIME_PROFILE_TAU_SECONDS = np.float32(30 * 24 * 60 * 60)
 SEQ_TIME_HISTORY_FEATURE_ID_BASE = -1100
 SEQ_TIME_HISTORY_DIM_PER_DOMAIN = (
-    len(SEQ_TIME_WINDOW_SECONDS) + len(SEQ_TIME_DECAY_TAU_SECONDS)
+    2 + len(SEQ_TIME_WINDOW_SECONDS) + len(SEQ_TIME_DECAY_TAU_SECONDS) + 4
 )
 
 
@@ -365,37 +371,24 @@ def _log_schema_ts_fids(
     )
 
 
-def _build_timestamp_dense_features(
+def _build_exposure_time_dense_features(
     timestamps: "npt.NDArray[np.int64]",
 ) -> "npt.NDArray[np.float32]":
-    """Build UTC cyclic dense features from sample-level ``timestamp``.
+    """Build UTC exposure-time dense features from sample-level timestamp.
 
-    Args:
-        timestamps: Unix-second timestamps with shape ``[B]``.
-
-    Returns:
-        A float32 array with shape ``[B, 8]``:
-        minute_of_day sin/cos, day_of_week sin/cos, hour sin/cos,
-        is_weekend, is_work_hour.
+    Output columns:
+      minute_of_day sin/cos, day_of_week sin/cos, is_weekend, is_work_hour.
+    ``label_time`` is intentionally not used.
     """
     seconds = timestamps.astype(np.int64, copy=False)
-    seconds_in_day = seconds % 86400
-    hour = seconds_in_day // 3600
-    minute = (seconds_in_day % 3600) // 60
-    minute_of_day = hour * 60 + minute
-
-    # Unix epoch 1970-01-01 is Thursday. With Monday=0, Thursday=3.
-    day_index = seconds // 86400
-    day_of_week = (day_index + 3) % 7
+    minute_of_day = _minute_of_day_from_seconds(seconds)
+    day_of_week = _day_of_week_from_seconds(seconds)
 
     minute_angle = 2.0 * np.pi * minute_of_day / 1440.0
     dow_angle = 2.0 * np.pi * day_of_week / 7.0
-    hour_angle = 2.0 * np.pi * hour / 24.0
-
     is_weekend = (day_of_week >= 5).astype(np.float32)
-    is_work_hour = (
-        (hour >= 9) & (hour < 18) & (day_of_week < 5)
-    ).astype(np.float32)
+    is_work_hour = _is_work_hour_from_seconds(
+        seconds, day_of_week).astype(np.float32)
 
     return np.stack(
         [
@@ -403,8 +396,6 @@ def _build_timestamp_dense_features(
             np.cos(minute_angle),
             np.sin(dow_angle),
             np.cos(dow_angle),
-            np.sin(hour_angle),
-            np.cos(hour_angle),
             is_weekend,
             is_work_hour,
         ],
@@ -430,7 +421,12 @@ def _fill_seq_time_history_dense_features(
     values = raw_values.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
 
     out[:] = 0.0
+    has_idx = 0
+    len_idx = 1
+    count_offset = 2
     n_windows = len(SEQ_TIME_WINDOW_SECONDS)
+    decay_offset = count_offset + n_windows
+    match_offset = decay_offset + len(SEQ_TIME_DECAY_TAU_SECONDS)
 
     for i in range(timestamps.shape[0]):
         start = int(offsets[i])
@@ -443,18 +439,75 @@ def _fill_seq_time_history_dense_features(
         if not valid.any():
             continue
 
-        deltas = int(timestamps[i]) - seq_ts[valid]
-        deltas = deltas[deltas >= 0]
+        valid_ts = seq_ts[valid]
+        deltas = int(timestamps[i]) - valid_ts
+        non_future = deltas >= 0
+        deltas = deltas[non_future]
         if deltas.size == 0:
             continue
+        valid_ts = valid_ts[non_future]
+
+        out[i, has_idx] = 1.0
+        out[i, len_idx] = np.float32(np.log1p(deltas.size))
 
         counts = (deltas[:, None] <= SEQ_TIME_WINDOW_SECONDS).sum(axis=0)
-        out[i, :n_windows] = np.log1p(counts).astype(np.float32)
+        out[i, count_offset:count_offset + n_windows] = (
+            np.log1p(counts).astype(np.float32)
+        )
 
         deltas_f = deltas.astype(np.float32, copy=False)
         for j, tau in enumerate(SEQ_TIME_DECAY_TAU_SECONDS):
             decay_sum = np.exp(-deltas_f / tau).sum(dtype=np.float32)
-            out[i, n_windows + j] = np.log1p(decay_sum)
+            out[i, decay_offset + j] = np.log1p(decay_sum)
+
+        weights = np.exp(
+            -deltas_f / SEQ_TIME_PROFILE_TAU_SECONDS
+        ).astype(np.float32, copy=False)
+        weight_sum = weights.sum(dtype=np.float32)
+        if weight_sum <= 0:
+            continue
+
+        valid_ts = valid_ts.astype(np.int64, copy=False)
+        hist_minute_of_day = _minute_of_day_from_seconds(valid_ts)
+        hist_minute_angle = 2.0 * np.pi * hist_minute_of_day / 1440.0
+        hist_day_sin = np.sin(hist_minute_angle).astype(np.float32)
+        hist_day_cos = np.cos(hist_minute_angle).astype(np.float32)
+        hist_day_sin_mean = (
+            weights * hist_day_sin).sum(dtype=np.float32) / weight_sum
+        hist_day_cos_mean = (
+            weights * hist_day_cos).sum(dtype=np.float32) / weight_sum
+
+        cur_minute_of_day = int((int(timestamps[i]) % 86400) // 60)
+        cur_minute_angle = 2.0 * np.pi * cur_minute_of_day / 1440.0
+        cur_day_sin = np.float32(np.sin(cur_minute_angle))
+        cur_day_cos = np.float32(np.cos(cur_minute_angle))
+        day_phase_match = (
+            cur_day_sin * hist_day_sin_mean
+            + cur_day_cos * hist_day_cos_mean
+        )
+        hist_day_concentration = np.float32(np.sqrt(
+            hist_day_sin_mean * hist_day_sin_mean
+            + hist_day_cos_mean * hist_day_cos_mean
+        ))
+
+        hist_dow = _day_of_week_from_seconds(valid_ts)
+        hist_weekend = (hist_dow >= 5).astype(np.float32)
+        hist_work_hour = _is_work_hour_from_seconds(
+            valid_ts, hist_dow).astype(np.float32)
+        hist_weekend_ratio = (
+            weights * hist_weekend).sum(dtype=np.float32) / weight_sum
+        hist_work_hour_ratio = (
+            weights * hist_work_hour).sum(dtype=np.float32) / weight_sum
+
+        out[i, match_offset:match_offset + 4] = np.array(
+            [
+                day_phase_match,
+                hist_day_concentration,
+                hist_weekend_ratio,
+                hist_work_hour_ratio,
+            ],
+            dtype=np.float32,
+        )
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -535,7 +588,7 @@ class PCVRParquetDataset(IterableDataset):
         self.is_training = is_training
         self.neg_keep_prob = neg_keep_prob
         self.include_metadata = include_metadata
-        self.timestamp_dense_dim = TIMESTAMP_DENSE_DIM
+        self.exposure_time_dense_dim = EXPOSURE_TIME_DENSE_DIM
         self.seq_time_history_dim_per_domain = SEQ_TIME_HISTORY_DIM_PER_DOMAIN
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
@@ -666,9 +719,9 @@ class PCVRParquetDataset(IterableDataset):
         self.user_dense_schema: FeatureSchema = FeatureSchema()
         for fid, dim in self._user_dense_cols:
             self.user_dense_schema.add(fid, dim)
-        self._timestamp_dense_offset = self.user_dense_schema.total_dim
+        self.exposure_time_feature_offset = self.user_dense_schema.total_dim
         self.user_dense_schema.add(
-            TIMESTAMP_DENSE_FEATURE_ID, self.timestamp_dense_dim)
+            EXPOSURE_TIME_FEATURE_ID, self.exposure_time_dense_dim)
 
         # ---- item_dense (empty) ----
         self.item_dense_schema: FeatureSchema = FeatureSchema()
@@ -1116,9 +1169,9 @@ class PCVRParquetDataset(IterableDataset):
         for ci, dim, offset in self._user_dense_plan:
             col = batch.column(ci)
             self._fill_varlen_float_column(col, user_dense[:, offset:offset + dim])
-        ts_end = self._timestamp_dense_offset + self.timestamp_dense_dim
-        user_dense[:, self._timestamp_dense_offset:ts_end] = (
-            _build_timestamp_dense_features(timestamps)
+        exposure_end = self.exposure_time_feature_offset + self.exposure_time_dense_dim
+        user_dense[:, self.exposure_time_feature_offset:exposure_end] = (
+            _build_exposure_time_dense_features(timestamps)
         )
 
         result = {

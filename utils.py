@@ -11,6 +11,33 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _minute_of_day_from_seconds(seconds: np.ndarray) -> np.ndarray:
+    """Return UTC minute-of-day values for Unix-second timestamps."""
+    seconds_in_day = seconds % 86400
+    return seconds_in_day // 60
+
+
+def _day_of_week_from_seconds(seconds: np.ndarray) -> np.ndarray:
+    """Return UTC day-of-week values for Unix-second timestamps.
+
+    Monday is 0 and Sunday is 6.
+    """
+    # Unix epoch 1970-01-01 is Thursday. With Monday=0, Thursday=3.
+    return ((seconds // 86400) + 3) % 7
+
+
+def _is_work_hour_from_seconds(
+    seconds: np.ndarray,
+    day_of_week: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Return a UTC work-hour mask for Unix-second timestamps."""
+    seconds_in_day = seconds % 86400
+    hour = seconds_in_day // 3600
+    if day_of_week is None:
+        day_of_week = _day_of_week_from_seconds(seconds)
+    return (hour >= 9) & (hour < 18) & (day_of_week < 5)
+
+
 class LogFormatter:
     """Custom ``logging.Formatter`` that prefixes every record with the
     wall-clock timestamp and the elapsed wall-clock time since this

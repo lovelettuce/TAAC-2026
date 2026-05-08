@@ -33,9 +33,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
      --emb_skip_threshold 1000000 \
      --num_workers 9 \
      --neg_keep_prob 0.8 \
-     --num_epochs 999 \
+     --num_epochs 5 \
      --amp \
      --amp_dtype bf16 \
      --reinit_sparse_after_epoch 1 \
-     --reinit_cardinality_threshold 1000000 \
+     --reinit_cardinality_threshold 1 \
      "$@"
