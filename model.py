@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import List, NamedTuple, Tuple, Optional, Union
+from typing import Dict, List, NamedTuple, Tuple, Optional, Union
 
 
 class ModelInput(NamedTuple):
@@ -984,7 +984,69 @@ class MultiSeqHyFormerBlock(nn.Module):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-class GroupNSTokenizer(nn.Module):
+class _PairedFeatureFusionMixin:
+    """Shared paired ``id + dense value`` fusion for user-side NS tokenizers."""
+
+    def _init_paired_feature_fusion(
+        self,
+        paired_feature_specs: Optional[List[Tuple[int, int, int, int, int]]],
+        emb_dim: int,
+    ) -> None:
+        self.paired_specs_by_fid_idx: Dict[int, Tuple[int, int]] = {}
+        pair_mlps = {}
+        for fid, fid_idx, int_offset, dense_offset, length in paired_feature_specs or []:
+            if fid_idx < 0 or fid_idx >= len(self.feature_specs):
+                raise ValueError(
+                    f"paired user fid {fid} has invalid feature index {fid_idx}")
+            _, spec_offset, spec_length = self.feature_specs[fid_idx]
+            if spec_offset != int_offset or spec_length != length:
+                raise ValueError(
+                    f"paired user fid {fid} spec mismatch: "
+                    f"feature_specs offset/length=({spec_offset}, {spec_length}), "
+                    f"paired offset/length=({int_offset}, {length})"
+                )
+            self.paired_specs_by_fid_idx[fid_idx] = (dense_offset, length)
+            pair_mlps[str(fid_idx)] = nn.Sequential(
+                nn.Linear(emb_dim + 1, emb_dim),
+                nn.SiLU(),
+                nn.LayerNorm(emb_dim),
+            )
+        self.pair_mlps = nn.ModuleDict(pair_mlps)
+
+    def _embed_fid(
+        self,
+        fid_idx: int,
+        int_feats: torch.Tensor,
+        dense_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        vs, offset, length = self.feature_specs[fid_idx]
+        emb_real_idx = self._emb_index[fid_idx]
+        if emb_real_idx == -1:
+            return int_feats.new_zeros(int_feats.shape[0], self.emb_dim, dtype=torch.float)
+
+        emb_layer = self.embs[emb_real_idx]
+        pair_spec = self.paired_specs_by_fid_idx.get(fid_idx)
+        if length == 1 and pair_spec is None:
+            return emb_layer(int_feats[:, offset].long())
+
+        vals = int_feats[:, offset:offset + length].long()
+        emb_all = emb_layer(vals)
+        mask = (vals != 0).float().unsqueeze(-1)
+
+        if pair_spec is not None:
+            if dense_feats is None:
+                raise ValueError("paired user features require dense_feats")
+            dense_offset, dense_length = pair_spec
+            dense_vals = dense_feats[:, dense_offset:dense_offset + dense_length]
+            dense_vals = torch.nan_to_num(dense_vals.float()).unsqueeze(-1)
+            pair_input = torch.cat([emb_all, dense_vals], dim=-1)
+            emb_all = self.pair_mlps[str(fid_idx)](pair_input)
+
+        count = mask.sum(dim=1).clamp(min=1)
+        return (emb_all * mask).sum(dim=1) / count
+
+
+class GroupNSTokenizer(nn.Module, _PairedFeatureFusionMixin):
     """NS tokenizer used by ns_tokenizer_type='group'.
 
     Groups discrete features by fid, applies shared embedding with mean
@@ -992,9 +1054,15 @@ class GroupNSTokenizer(nn.Module):
     NS token (one token per group).
     """
 
-    def __init__(self, feature_specs: List[Tuple[int, int, int]],
-                 groups: List[List[int]], emb_dim: int, d_model: int,
-                 emb_skip_threshold: int = 0) -> None:
+    def __init__(
+        self,
+        feature_specs: List[Tuple[int, int, int]],
+        groups: List[List[int]],
+        emb_dim: int,
+        d_model: int,
+        emb_skip_threshold: int = 0,
+        paired_feature_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
+    ) -> None:
         super().__init__()
         self.feature_specs = feature_specs
         self.groups = groups
@@ -1003,9 +1071,19 @@ class GroupNSTokenizer(nn.Module):
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
+        paired_fid_indices = {
+            fid_idx for _, fid_idx, _, _, _ in paired_feature_specs or []
+        }
         embs = []
-        for vs, offset, length in feature_specs:
-            skip = int(vs) <= 0 or (emb_skip_threshold > 0 and int(vs) > emb_skip_threshold)
+        for fid_idx, (vs, offset, length) in enumerate(feature_specs):
+            skip = (
+                int(vs) <= 0
+                or (
+                    fid_idx not in paired_fid_indices
+                    and emb_skip_threshold > 0
+                    and int(vs) > emb_skip_threshold
+                )
+            )
             if skip:
                 embs.append(None)
             else:
@@ -1021,6 +1099,8 @@ class GroupNSTokenizer(nn.Module):
             else:
                 self._emb_index.append(-1)
 
+        self._init_paired_feature_fusion(paired_feature_specs, emb_dim)
+
         # Per-group projection: num_fids_in_group * emb_dim -> d_model (with LayerNorm)
         self.group_projs = nn.ModuleList([
             nn.Sequential(
@@ -1030,7 +1110,11 @@ class GroupNSTokenizer(nn.Module):
             for group in groups
         ])
 
-    def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        int_feats: torch.Tensor,
+        dense_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Embeds and projects grouped discrete features into NS tokens.
 
         Args:
@@ -1043,30 +1127,14 @@ class GroupNSTokenizer(nn.Module):
         for group, proj in zip(self.groups, self.group_projs):
             fid_embs = []
             for fid_idx in group:
-                vs, offset, length = self.feature_specs[fid_idx]
-                emb_real_idx = self._emb_index[fid_idx]
-                if emb_real_idx == -1:
-                    # Filtered high-cardinality feature: output zero vector
-                    fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
-                else:
-                    emb_layer = self.embs[emb_real_idx]
-                    if length == 1:
-                        # Single-value feature: direct lookup
-                        fid_emb = emb_layer(int_feats[:, offset].long())  # (B, emb_dim)
-                    else:
-                        # Multi-value feature: lookup then mean pooling (ignoring padding=0)
-                        vals = int_feats[:, offset:offset + length].long()  # (B, length)
-                        emb_all = emb_layer(vals)  # (B, length, emb_dim)
-                        mask = (vals != 0).float().unsqueeze(-1)  # (B, length, 1)
-                        count = mask.sum(dim=1).clamp(min=1)  # (B, 1)
-                        fid_emb = (emb_all * mask).sum(dim=1) / count  # (B, emb_dim)
+                fid_emb = self._embed_fid(fid_idx, int_feats, dense_feats)
                 fid_embs.append(fid_emb)
             cat_emb = torch.cat(fid_embs, dim=-1)  # (B, num_fids*emb_dim)
             tokens.append(F.silu(proj(cat_emb)).unsqueeze(1))  # (B, 1, D)
         return torch.cat(tokens, dim=1)  # (B, num_groups, D)
 
 
-class RankMixerNSTokenizer(nn.Module):
+class RankMixerNSTokenizer(nn.Module, _PairedFeatureFusionMixin):
     """NS Tokenizer following the RankMixer paper's approach.
 
     All group embedding vectors are concatenated into a single long vector,
@@ -1082,6 +1150,7 @@ class RankMixerNSTokenizer(nn.Module):
         d_model: int,
         num_ns_tokens: int,
         emb_skip_threshold: int = 0,
+        paired_feature_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
     ) -> None:
         """Initializes RankMixerNSTokenizer.
 
@@ -1102,9 +1171,19 @@ class RankMixerNSTokenizer(nn.Module):
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
+        paired_fid_indices = {
+            fid_idx for _, fid_idx, _, _, _ in paired_feature_specs or []
+        }
         embs = []
-        for vs, offset, length in feature_specs:
-            skip = int(vs) <= 0 or (emb_skip_threshold > 0 and int(vs) > emb_skip_threshold)
+        for fid_idx, (vs, offset, length) in enumerate(feature_specs):
+            skip = (
+                int(vs) <= 0
+                or (
+                    fid_idx not in paired_fid_indices
+                    and emb_skip_threshold > 0
+                    and int(vs) > emb_skip_threshold
+                )
+            )
             if skip:
                 embs.append(None)
             else:
@@ -1119,6 +1198,8 @@ class RankMixerNSTokenizer(nn.Module):
                 real_idx += 1
             else:
                 self._emb_index.append(-1)
+
+        self._init_paired_feature_fusion(paired_feature_specs, emb_dim)
 
         # Compute total embedding dim: sum of all fids across all groups
         total_num_fids = sum(len(g) for g in groups)
@@ -1144,7 +1225,11 @@ class RankMixerNSTokenizer(nn.Module):
             f"num_ns_tokens={num_ns_tokens}, pad={self._pad_size}"
         )
 
-    def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        int_feats: torch.Tensor,
+        dense_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Embeds all features, concatenates, splits, and projects.
 
         Args:
@@ -1157,20 +1242,7 @@ class RankMixerNSTokenizer(nn.Module):
         all_embs = []
         for group in self.groups:
             for fid_idx in group:
-                vs, offset, length = self.feature_specs[fid_idx]
-                emb_real_idx = self._emb_index[fid_idx]
-                if emb_real_idx == -1:
-                    fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
-                else:
-                    emb_layer = self.embs[emb_real_idx]
-                    if length == 1:
-                        fid_emb = emb_layer(int_feats[:, offset].long())
-                    else:
-                        vals = int_feats[:, offset:offset + length].long()
-                        emb_all = emb_layer(vals)
-                        mask = (vals != 0).float().unsqueeze(-1)
-                        count = mask.sum(dim=1).clamp(min=1)
-                        fid_emb = (emb_all * mask).sum(dim=1) / count
+                fid_emb = self._embed_fid(fid_idx, int_feats, dense_feats)
                 all_embs.append(fid_emb)
 
         cat_emb = torch.cat(all_embs, dim=-1)  # (B, total_emb_dim)
@@ -1206,6 +1278,8 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
+        paired_user_feature_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
+        user_dense_keep_indices: Optional[List[int]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1254,6 +1328,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                paired_feature_specs=paired_user_feature_specs,
             )
             num_user_ns = len(user_ns_groups)
 
@@ -1263,6 +1338,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                paired_feature_specs=None,
             )
             num_item_ns = len(item_ns_groups)
         elif ns_tokenizer_type == 'rankmixer':
@@ -1279,6 +1355,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=user_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                paired_feature_specs=paired_user_feature_specs,
             )
             num_user_ns = user_ns_tokens
 
@@ -1289,16 +1366,37 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=item_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                paired_feature_specs=None,
             )
             num_item_ns = item_ns_tokens
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
         # User dense feature projection (if available)
-        self.has_user_dense = user_dense_dim > 0
+        if user_dense_keep_indices is None:
+            effective_user_dense_dim = user_dense_dim
+            self.register_buffer('user_dense_keep_indices', None, persistent=False)
+        else:
+            if len(set(user_dense_keep_indices)) != len(user_dense_keep_indices):
+                raise ValueError("user_dense_keep_indices contains duplicate positions")
+            if any(i < 0 or i >= user_dense_dim for i in user_dense_keep_indices):
+                raise ValueError(
+                    f"user_dense_keep_indices must be in [0, {user_dense_dim}), "
+                    f"got min={min(user_dense_keep_indices, default=0)}, "
+                    f"max={max(user_dense_keep_indices, default=0)}"
+                )
+            effective_user_dense_dim = len(user_dense_keep_indices)
+            self.register_buffer(
+                'user_dense_keep_indices',
+                torch.tensor(user_dense_keep_indices, dtype=torch.long),
+                persistent=False,
+            )
+        self.user_dense_input_dim = user_dense_dim
+        self.user_dense_effective_dim = effective_user_dense_dim
+        self.has_user_dense = effective_user_dense_dim > 0
         if self.has_user_dense:
             self.user_dense_proj = nn.Sequential(
-                nn.Linear(user_dense_dim, d_model),
+                nn.Linear(effective_user_dense_dim, d_model),
                 nn.LayerNorm(d_model),
             )
 
@@ -1649,15 +1747,27 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _project_user_dense_token(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        """Project non-paired user dense features to the dense NS token."""
+        if self.user_dense_keep_indices is not None:
+            user_dense_feats = user_dense_feats.index_select(
+                dim=1,
+                index=self.user_dense_keep_indices,
+            )
+        return F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
+        user_ns = self.user_ns_tokenizer(
+            inputs.user_int_feats,
+            dense_feats=inputs.user_dense_feats,
+        )   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_tok = self._project_user_dense_token(inputs.user_dense_feats)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1695,12 +1805,15 @@ class PCVRHyFormer(nn.Module):
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs inference without dropout, returning both logits and embeddings."""
         # Reuses forward logic but without dropout
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
+        user_ns = self.user_ns_tokenizer(
+            inputs.user_int_feats,
+            dense_feats=inputs.user_dense_feats,
+        )
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            user_dense_tok = self._project_user_dense_token(inputs.user_dense_feats)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:

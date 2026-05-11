@@ -102,6 +102,65 @@ class FeatureSchema:
         lines.append("])")
         return "\n".join(lines)
 
+
+PAIRED_USER_FIDS: Tuple[int, ...] = (62, 63, 64, 65, 66, 89, 90, 91)
+PairedUserFeatureSpec = Tuple[int, int, int, int, int]
+
+
+def build_paired_user_feature_specs(
+    user_int_schema: FeatureSchema,
+    user_dense_schema: FeatureSchema,
+    paired_fids: Tuple[int, ...] = PAIRED_USER_FIDS,
+) -> List[PairedUserFeatureSpec]:
+    """Build metadata for aligned ``user_int``/``user_dense`` list features.
+
+    Each returned tuple is ``(fid, int_fid_idx, int_offset, dense_offset,
+    length)``. The model uses ``int_fid_idx`` to replace that fid's normal
+    int-only pooled embedding with a paired ``id + dense value`` fusion.
+    """
+    user_int_fid_to_idx = {
+        fid: i for i, (fid, _, _) in enumerate(user_int_schema.entries)
+    }
+    user_dense_fids = set(user_dense_schema.feature_ids)
+    specs: List[PairedUserFeatureSpec] = []
+
+    for fid in paired_fids:
+        if fid not in user_int_fid_to_idx:
+            raise ValueError(f"paired user fid {fid} missing from user_int_schema")
+        if fid not in user_dense_fids:
+            raise ValueError(f"paired user fid {fid} missing from user_dense_schema")
+
+        int_offset, int_length = user_int_schema.get_offset_length(fid)
+        dense_offset, dense_length = user_dense_schema.get_offset_length(fid)
+        if int_length != dense_length:
+            raise ValueError(
+                f"paired user fid {fid} length mismatch: "
+                f"user_int length={int_length}, user_dense length={dense_length}"
+            )
+        specs.append((
+            fid,
+            user_int_fid_to_idx[fid],
+            int_offset,
+            dense_offset,
+            int_length,
+        ))
+
+    return specs
+
+
+def build_user_dense_keep_indices(
+    user_dense_schema: FeatureSchema,
+    excluded_fids: Tuple[int, ...] = PAIRED_USER_FIDS,
+) -> List[int]:
+    """Return dense column positions that stay on the ordinary dense FFN path."""
+    excluded = set(excluded_fids)
+    keep: List[int] = []
+    for fid, offset, length in user_dense_schema.entries:
+        if fid in excluded:
+            continue
+        keep.extend(range(offset, offset + length))
+    return keep
+
 # Use filesystem-based tensor sharing (instead of /dev/shm) to avoid running
 # out of shared memory when many DataLoader workers are active.
 torch.multiprocessing.set_sharing_strategy('file_system')

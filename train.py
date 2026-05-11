@@ -19,7 +19,14 @@ from typing import List, Tuple
 import torch
 
 from utils import set_seed, EarlyStopping, create_logger
-from dataset import FeatureSchema, get_pcvr_data, NUM_TIME_BUCKETS
+from dataset import (
+    FeatureSchema,
+    PAIRED_USER_FIDS,
+    build_paired_user_feature_specs,
+    build_user_dense_keep_indices,
+    get_pcvr_data,
+    NUM_TIME_BUCKETS,
+)
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
@@ -314,6 +321,18 @@ def main() -> None:
         pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         pcvr_dataset.item_int_schema, pcvr_dataset.item_int_vocab_sizes)
+    paired_user_feature_specs = build_paired_user_feature_specs(
+        pcvr_dataset.user_int_schema,
+        pcvr_dataset.user_dense_schema,
+    )
+    user_dense_keep_indices = build_user_dense_keep_indices(
+        pcvr_dataset.user_dense_schema,
+    )
+    logging.info(f"Paired user fids: {list(PAIRED_USER_FIDS)}")
+    logging.info(f"Paired user feature specs: {paired_user_feature_specs}")
+    logging.info(
+        f"User dense FFN keeps {len(user_dense_keep_indices)} / "
+        f"{pcvr_dataset.user_dense_schema.total_dim} dims")
 
     model_args = {
         "user_int_feature_specs": user_int_feature_specs,
@@ -323,6 +342,8 @@ def main() -> None:
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
+        "paired_user_feature_specs": paired_user_feature_specs,
+        "user_dense_keep_indices": user_dense_keep_indices,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,

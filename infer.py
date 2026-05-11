@@ -26,7 +26,14 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS
+from dataset import (
+    FeatureSchema,
+    PAIRED_USER_FIDS,
+    build_paired_user_feature_specs,
+    build_user_dense_keep_indices,
+    PCVRParquetDataset,
+    NUM_TIME_BUCKETS,
+)
 from model import PCVRHyFormer, ModelInput
 
 
@@ -163,6 +170,7 @@ def build_model(
     dataset: PCVRParquetDataset,
     model_cfg: Dict[str, Any],
     ns_groups_json: Optional[str] = None,
+    enable_paired_user_features: bool = True,
     device: str = 'cpu',
 ) -> PCVRHyFormer:
     """Construct a ``PCVRHyFormer`` from the dataset schema, an NS-groups JSON,
@@ -174,6 +182,10 @@ def build_model(
             ``resolve_model_cfg``.
         ns_groups_json: path to the NS-groups JSON file, or ``None`` / empty
             string to disable it (each feature becomes its own singleton group).
+        enable_paired_user_features: if True, enable the paired
+            user_int/user_dense fusion path used by checkpoints containing
+            ``user_ns_tokenizer.pair_mlps``. If False, build the legacy model
+            where all user dense columns go through ``user_dense_proj``.
         device: torch device.
     """
     # NS grouping. The JSON schema uses *fid* (feature id) values; convert
@@ -219,6 +231,25 @@ def build_model(
         dataset.user_int_schema, dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         dataset.item_int_schema, dataset.item_int_vocab_sizes)
+    if enable_paired_user_features:
+        paired_user_feature_specs = build_paired_user_feature_specs(
+            dataset.user_int_schema,
+            dataset.user_dense_schema,
+        )
+        user_dense_keep_indices = build_user_dense_keep_indices(
+            dataset.user_dense_schema,
+        )
+        logging.info(f"Paired user fids: {list(PAIRED_USER_FIDS)}")
+        logging.info(f"Paired user feature specs: {paired_user_feature_specs}")
+        logging.info(
+            f"User dense FFN keeps {len(user_dense_keep_indices)} / "
+            f"{dataset.user_dense_schema.total_dim} dims")
+    else:
+        paired_user_feature_specs = None
+        user_dense_keep_indices = None
+        logging.info(
+            "Paired user feature fusion disabled for this checkpoint; "
+            "all user dense dims stay on the ordinary dense FFN path.")
 
     logging.info(f"Building PCVRHyFormer with cfg: {model_cfg}")
     model = PCVRHyFormer(
@@ -229,6 +260,8 @@ def build_model(
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
+        paired_user_feature_specs=paired_user_feature_specs,
+        user_dense_keep_indices=user_dense_keep_indices,
         **model_cfg,
     ).to(device)
 
@@ -239,11 +272,13 @@ def load_model_state_strict(
     model: nn.Module,
     ckpt_path: str,
     device: str,
+    state_dict: Optional[Dict[str, torch.Tensor]] = None,
 ) -> None:
     """Strictly load ``state_dict``; any missing/unexpected key fails fast
     with a diagnostic message.
     """
-    state_dict = torch.load(ckpt_path, map_location=device)
+    if state_dict is None:
+        state_dict = torch.load(ckpt_path, map_location=device)
     try:
         model.load_state_dict(state_dict, strict=True)
     except RuntimeError as e:
@@ -266,6 +301,44 @@ def get_ckpt_path() -> Optional[str]:
         if item.endswith(".pt"):
             return os.path.join(ckpt_path, item)
     return None
+
+
+def _checkpoint_uses_paired_user_features(
+    state_dict: Dict[str, torch.Tensor],
+    full_user_dense_dim: int,
+    paired_user_dense_dim: int,
+) -> bool:
+    """Infer whether a checkpoint was trained with paired user feature fusion."""
+    has_pair_mlps = any(
+        key.startswith('user_ns_tokenizer.pair_mlps.')
+        for key in state_dict.keys()
+    )
+    dense_weight = state_dict.get('user_dense_proj.0.weight')
+    ckpt_dense_dim = (
+        int(dense_weight.shape[1])
+        if isinstance(dense_weight, torch.Tensor) and dense_weight.ndim == 2
+        else None
+    )
+
+    if has_pair_mlps:
+        if ckpt_dense_dim is not None and ckpt_dense_dim != paired_user_dense_dim:
+            logging.warning(
+                f"Checkpoint has paired fusion parameters but user_dense_proj "
+                f"input dim is {ckpt_dense_dim}; expected paired dim "
+                f"{paired_user_dense_dim}. Building paired model because "
+                f"pair_mlps are present.")
+        return True
+
+    if ckpt_dense_dim == paired_user_dense_dim:
+        return True
+    if ckpt_dense_dim == full_user_dense_dim:
+        return False
+
+    logging.warning(
+        f"Cannot confidently infer paired feature mode from checkpoint: "
+        f"user_dense_proj input dim={ckpt_dense_dim}, full dim={full_user_dense_dim}, "
+        f"paired dim={paired_user_dense_dim}. Falling back to legacy non-paired mode.")
+    return False
 
 
 def _batch_to_model_input(
@@ -344,6 +417,29 @@ def main() -> None:
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")
 
+    # ---- Load checkpoint metadata before model construction. Paired feature
+    # fusion changes parameter names and the input dimension of user_dense_proj,
+    # so the model must be built to match the checkpoint exactly.
+    ckpt_path = get_ckpt_path()
+    if ckpt_path is None:
+        raise FileNotFoundError(
+            f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
+            f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}. "
+            "This typically means the training job wrote only the sidecar "
+            "files (schema.json / train_config.json) for this step but did "
+            "not persist model.pt — a symptom of a race between "
+            "_remove_old_best_dirs and EarlyStopping.save_checkpoint."
+        )
+    logging.info(f"Loading checkpoint metadata from {ckpt_path}")
+    state_dict = torch.load(ckpt_path, map_location='cpu')
+    paired_dense_dim = len(build_user_dense_keep_indices(test_dataset.user_dense_schema))
+    enable_paired_user_features = _checkpoint_uses_paired_user_features(
+        state_dict,
+        full_user_dense_dim=test_dataset.user_dense_schema.total_dim,
+        paired_user_dense_dim=paired_dense_dim,
+    )
+    logging.info(f"enable_paired_user_features={enable_paired_user_features}")
+
     # ---- Build model: every structural hyperparameter is resolved from train_config ----
     model_cfg = resolve_model_cfg(train_config)
 
@@ -362,22 +458,13 @@ def main() -> None:
         test_dataset,
         model_cfg=model_cfg,
         ns_groups_json=ns_groups_json,
+        enable_paired_user_features=enable_paired_user_features,
         device=device,
     )
 
     # ---- Strictly load weights ----
-    ckpt_path = get_ckpt_path()
-    if ckpt_path is None:
-        raise FileNotFoundError(
-            f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
-            f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}. "
-            "This typically means the training job wrote only the sidecar "
-            "files (schema.json / train_config.json) for this step but did "
-            "not persist model.pt — a symptom of a race between "
-            "_remove_old_best_dirs and EarlyStopping.save_checkpoint."
-        )
     logging.info(f"Loading checkpoint from {ckpt_path}")
-    load_model_state_strict(model, ckpt_path, device)
+    load_model_state_strict(model, ckpt_path, device, state_dict=state_dict)
     model.eval()
     logging.info("Model loaded successfully")
 
