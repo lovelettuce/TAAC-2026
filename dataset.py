@@ -190,6 +190,16 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+# Derived dense feature appended to ``user_dense_feats`` when
+# ``use_exposure_time_dense`` is enabled. It is not backed by a Parquet column.
+DERIVED_EXPOSURE_TIME_DENSE_FID = 1_000_000
+EXPOSURE_TIME_DENSE_DIM = 4
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+MINUTES_PER_DAY = 1440
+HOURS_PER_DAY = 24
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -214,6 +224,7 @@ class PCVRParquetDataset(IterableDataset):
         is_training: bool = True,
         neg_keep_prob: float = 1.0,
         include_metadata: bool = True,
+        use_exposure_time_dense: bool = False,
     ) -> None:
         """
         Args:
@@ -238,6 +249,9 @@ class PCVRParquetDataset(IterableDataset):
                 yielded batches. Training does not consume them after time
                 buckets are built, so get_pcvr_data disables this to avoid
                 needless device copies and Python list handling.
+            use_exposure_time_dense: if True, append four derived dense
+                features from the exposure ``timestamp``: minute/hour
+                sin/cos within the day.
         """
         super().__init__()
 
@@ -263,6 +277,7 @@ class PCVRParquetDataset(IterableDataset):
         self.is_training = is_training
         self.neg_keep_prob = neg_keep_prob
         self.include_metadata = include_metadata
+        self.use_exposure_time_dense = bool(use_exposure_time_dense)
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -360,7 +375,8 @@ class PCVRParquetDataset(IterableDataset):
             f"PCVRParquetDataset: {self.num_rows} rows from "
             f"{len(self._parquet_files)} file(s), batch_size={batch_size}, "
             f"buffer_batches={buffer_batches}, shuffle={shuffle}, "
-            f"neg_keep_prob={neg_keep_prob}")
+            f"neg_keep_prob={neg_keep_prob}, "
+            f"use_exposure_time_dense={self.use_exposure_time_dense}")
 
     def _load_schema(self, schema_path: str, seq_max_lens: Dict[str, int]) -> None:
         """Populate per-group schema information from ``schema_path``."""
@@ -388,6 +404,17 @@ class PCVRParquetDataset(IterableDataset):
         self.user_dense_schema: FeatureSchema = FeatureSchema()
         for fid, dim in self._user_dense_cols:
             self.user_dense_schema.add(fid, dim)
+        self._exposure_time_dense_offset: Optional[int] = None
+        if self.use_exposure_time_dense:
+            if DERIVED_EXPOSURE_TIME_DENSE_FID in self.user_dense_schema.feature_ids:
+                raise ValueError(
+                    f"derived exposure time dense fid "
+                    f"{DERIVED_EXPOSURE_TIME_DENSE_FID} collides with schema")
+            self._exposure_time_dense_offset = self.user_dense_schema.total_dim
+            self.user_dense_schema.add(
+                DERIVED_EXPOSURE_TIME_DENSE_FID,
+                EXPOSURE_TIME_DENSE_DIM,
+            )
 
         # ---- item_dense (empty) ----
         self.item_dense_schema: FeatureSchema = FeatureSchema()
@@ -752,6 +779,26 @@ class PCVRParquetDataset(IterableDataset):
             use_len = min(raw_len, max_dim)
             out[i, :use_len] = values[start:start + use_len]
 
+    def _fill_exposure_time_dense_features(
+        self,
+        timestamps: "npt.NDArray[np.int64]",
+        out: "npt.NDArray[np.float32]",
+    ) -> None:
+        """Fill minute/hour in-day cyclic features from exposure timestamps."""
+        sec_of_day = np.remainder(timestamps, SECONDS_PER_DAY)
+        minute_of_day = np.floor_divide(sec_of_day, SECONDS_PER_MINUTE).astype(
+            np.float32)
+        hour_of_day = np.floor_divide(sec_of_day, SECONDS_PER_HOUR).astype(
+            np.float32)
+
+        minute_phase = minute_of_day * (2.0 * np.pi / MINUTES_PER_DAY)
+        hour_phase = hour_of_day * (2.0 * np.pi / HOURS_PER_DAY)
+
+        np.sin(minute_phase, out=out[:, 0])
+        np.cos(minute_phase, out=out[:, 1])
+        np.sin(hour_phase, out=out[:, 2])
+        np.cos(hour_phase, out=out[:, 3])
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
@@ -826,6 +873,12 @@ class PCVRParquetDataset(IterableDataset):
         for ci, dim, offset in self._user_dense_plan:
             col = batch.column(ci)
             self._fill_varlen_float_column(col, user_dense[:, offset:offset + dim])
+        if self._exposure_time_dense_offset is not None:
+            offset = self._exposure_time_dense_offset
+            self._fill_exposure_time_dense_features(
+                timestamps,
+                user_dense[:, offset:offset + EXPOSURE_TIME_DENSE_DIM],
+            )
 
         result = {
             'user_int_feats': torch.from_numpy(user_int.copy()),
@@ -928,6 +981,7 @@ def get_pcvr_data(
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
     neg_keep_prob: Optional[float] = None,
+    use_exposure_time_dense: bool = False,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -993,6 +1047,7 @@ def get_pcvr_data(
         clip_vocab=clip_vocab,
         neg_keep_prob=neg_keep_prob,
         include_metadata=False,
+        use_exposure_time_dense=use_exposure_time_dense,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -1017,6 +1072,7 @@ def get_pcvr_data(
         clip_vocab=clip_vocab,
         neg_keep_prob=1.0,
         include_metadata=False,
+        use_exposure_time_dense=use_exposure_time_dense,
     )
     _valid_kw = {}
     if valid_num_workers > 0:

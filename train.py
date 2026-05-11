@@ -96,6 +96,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--use_exposure_time_dense',
+                        dest='use_exposure_time_dense',
+                        action='store_true',
+                        default=True,
+                        help='Append exposure timestamp minute/hour in-day '
+                             'cyclic features to user_dense_feats (default on).')
+    parser.add_argument('--no_exposure_time_dense',
+                        dest='use_exposure_time_dense',
+                        action='store_false',
+                        help='Disable exposure timestamp dense features.')
     parser.add_argument('--neg_keep_prob', type=float, default=None,
                         help='Probability of keeping each raw negative training example. '
                              'Positive examples and validation data are always kept. '
@@ -295,6 +305,7 @@ def main() -> None:
         seed=args.seed,
         seq_max_lens=seq_max_lens,
         neg_keep_prob=args.neg_keep_prob,
+        use_exposure_time_dense=args.use_exposure_time_dense,
     )
     effective_neg_keep_prob = float(pcvr_dataset.neg_keep_prob)
     train_config = vars(args).copy()

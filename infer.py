@@ -395,6 +395,9 @@ def main() -> None:
 
     # ---- Load train_config.json (single source of truth for all hyperparams) ----
     train_config = load_train_config(model_dir)
+    use_exposure_time_dense = bool(
+        train_config.get('use_exposure_time_dense', False))
+    logging.info(f"use_exposure_time_dense={use_exposure_time_dense}")
 
     # ---- Parse seq_max_lens ----
     sml_str = train_config.get('seq_max_lens', _FALLBACK_SEQ_MAX_LENS)
@@ -413,6 +416,7 @@ def main() -> None:
         shuffle=False,
         buffer_batches=0,
         is_training=False,
+        use_exposure_time_dense=use_exposure_time_dense,
     )
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")
