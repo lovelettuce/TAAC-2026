@@ -12,7 +12,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --emb_skip_threshold 1000000 \
     --neg_keep_prob 0.85 \
     --num_workers 9 \
-    --num_epochs 6 \
+    --num_epochs 7 \
     --amp \
     --amp_dtype bf16 \
     --reinit_sparse_after_epoch 1 \
