@@ -26,6 +26,8 @@ from dataset import (
     build_user_dense_keep_indices,
     get_pcvr_data,
     NUM_TIME_BUCKETS,
+    NUM_HIST_HOUR_BUCKETS,
+    NUM_HIST_WEEKDAY_BUCKETS,
 )
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
@@ -162,6 +164,10 @@ def parse_args() -> argparse.Namespace:
                              'dataset.BUCKET_BOUNDARIES; this flag is a pure on/off switch.')
     parser.add_argument('--no_time_buckets', dest='use_time_buckets', action='store_false',
                         help='Disable the time-bucket embedding')
+    parser.add_argument('--use_seq_hist_time', action='store_true', default=True,
+                        help='Enable historical hour/weekday embeddings on sequence tokens')
+    parser.add_argument('--no_seq_hist_time', dest='use_seq_hist_time', action='store_false',
+                        help='Disable historical hour/weekday embeddings on sequence tokens')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -356,6 +362,10 @@ def main() -> None:
         "seq_causal": args.seq_causal,
         "action_num": args.action_num,
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
+        "num_hist_hour_buckets": (
+            NUM_HIST_HOUR_BUCKETS if args.use_seq_hist_time else 0),
+        "num_hist_weekday_buckets": (
+            NUM_HIST_WEEKDAY_BUCKETS if args.use_seq_hist_time else 0),
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,

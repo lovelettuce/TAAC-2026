@@ -190,6 +190,14 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+# Historical behavior time-of-day / day-of-week buckets used as token-level
+# sequence features. 0 is reserved for padding/missing timestamp.
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
+UNIX_EPOCH_WEEKDAY_OFFSET = 4  # 1970-01-01 is Thursday when Monday=0.
+NUM_HIST_HOUR_BUCKETS = 25     # 0=padding, 1..24=hour 0..23
+NUM_HIST_WEEKDAY_BUCKETS = 8   # 0=padding, 1..7=Monday..Sunday
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -308,6 +316,8 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
+        self._buf_seq_hist_hour = {}
+        self._buf_seq_hist_weekday = {}
         self._buf_seq_ts = {}
         self._buf_seq_td = {}
         self._buf_seq_lens = {}
@@ -316,6 +326,8 @@ class PCVRParquetDataset(IterableDataset):
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_hist_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_hist_weekday[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_ts[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
@@ -887,11 +899,16 @@ class PCVRParquetDataset(IterableDataset):
 
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
+            hist_hour = self._buf_seq_hist_hour[domain][:B]
+            hist_weekday = self._buf_seq_hist_weekday[domain][:B]
             time_bucket[:] = 0
+            hist_hour[:] = 0
+            hist_weekday[:] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_padded = self._buf_seq_ts[domain][:B]
                 self._fill_varlen_int_column(ts_col, ts_padded)
+                valid_ts = ts_padded > 0
 
                 time_diff = self._buf_seq_td[domain][:B]
                 np.subtract(timestamps.reshape(-1, 1), ts_padded, out=time_diff)
@@ -906,9 +923,25 @@ class PCVRParquetDataset(IterableDataset):
                 )
                 time_bucket[:] = raw_buckets.reshape(B, max_len)
                 time_bucket += 1
-                time_bucket[ts_padded == 0] = 0
+                time_bucket[~valid_ts] = 0
+
+                # Historical behavior occurrence time, computed only from
+                # per-token sequence timestamps. These features deliberately
+                # avoid using the current sample timestamp's hour/weekday.
+                np.remainder(ts_padded, SECONDS_PER_DAY, out=hist_hour)
+                np.floor_divide(hist_hour, SECONDS_PER_HOUR, out=hist_hour)
+                hist_hour += 1
+                hist_hour[~valid_ts] = 0
+
+                np.floor_divide(ts_padded, SECONDS_PER_DAY, out=hist_weekday)
+                hist_weekday += UNIX_EPOCH_WEEKDAY_OFFSET
+                np.remainder(hist_weekday, 7, out=hist_weekday)
+                hist_weekday += 1
+                hist_weekday[~valid_ts] = 0
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+            result[f'{domain}_hist_hour'] = torch.from_numpy(hist_hour.copy())
+            result[f'{domain}_hist_weekday'] = torch.from_numpy(hist_weekday.copy())
 
         return result
 
