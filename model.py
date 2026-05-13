@@ -1477,14 +1477,27 @@ class PCVRHyFormer(nn.Module):
             )
 
         # ================== Time Interval Bucket Embedding (optional) ==================
+        seq_time_fusion_input_dim = d_model
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
+            seq_time_fusion_input_dim += d_model
         if num_hist_hour_buckets > 0:
             self.hist_hour_embedding = nn.Embedding(
                 num_hist_hour_buckets, d_model, padding_idx=0)
+            seq_time_fusion_input_dim += d_model
         if num_hist_weekday_buckets > 0:
             self.hist_weekday_embedding = nn.Embedding(
                 num_hist_weekday_buckets, d_model, padding_idx=0)
+            seq_time_fusion_input_dim += d_model
+        self.has_seq_time_features = seq_time_fusion_input_dim > d_model
+        if self.has_seq_time_features:
+            self.seq_time_fusion = nn.Sequential(
+                nn.Linear(seq_time_fusion_input_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+            )
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1707,13 +1720,17 @@ class PCVRHyFormer(nn.Module):
         cat_emb = torch.cat(emb_list, dim=-1)  # (B, L, S*emb_dim)
         token_emb = F.gelu(proj(cat_emb))  # (B, L, D)
 
-        # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
+        # Fuse token-level time context by concatenation, then project back to d_model.
         if self.num_time_buckets > 0:
-            token_emb = token_emb + self.time_embedding(time_bucket_ids)
+            time_parts = [token_emb, self.time_embedding(time_bucket_ids)]
+        else:
+            time_parts = [token_emb]
         if self.num_hist_hour_buckets > 0:
-            token_emb = token_emb + self.hist_hour_embedding(hist_hour_ids)
+            time_parts.append(self.hist_hour_embedding(hist_hour_ids))
         if self.num_hist_weekday_buckets > 0:
-            token_emb = token_emb + self.hist_weekday_embedding(hist_weekday_ids)
+            time_parts.append(self.hist_weekday_embedding(hist_weekday_ids))
+        if self.has_seq_time_features:
+            token_emb = self.seq_time_fusion(torch.cat(time_parts, dim=-1))
 
         return token_emb
 
