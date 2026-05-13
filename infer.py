@@ -33,6 +33,8 @@ from dataset import (
     build_user_dense_keep_indices,
     PCVRParquetDataset,
     NUM_TIME_BUCKETS,
+    NUM_HIST_HOUR_BUCKETS,
+    NUM_HIST_WEEKDAY_BUCKETS,
 )
 from model import PCVRHyFormer, ModelInput
 
@@ -67,6 +69,8 @@ _FALLBACK_MODEL_CFG = {
     'seq_causal': False,
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
+    'num_hist_hour_buckets': NUM_HIST_HOUR_BUCKETS,
+    'num_hist_weekday_buckets': NUM_HIST_WEEKDAY_BUCKETS,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -155,6 +159,29 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing both 'num_time_buckets' and 'use_time_buckets', "
                     f"using fallback = {cfg[key]}")
+            continue
+
+        if key in ('num_hist_hour_buckets', 'num_hist_weekday_buckets'):
+            if key in train_config:
+                cfg[key] = train_config[key]
+            elif 'use_seq_hist_time' in train_config:
+                enabled = bool(train_config['use_seq_hist_time'])
+                cfg[key] = (
+                    NUM_HIST_HOUR_BUCKETS
+                    if key == 'num_hist_hour_buckets' and enabled
+                    else NUM_HIST_WEEKDAY_BUCKETS
+                    if key == 'num_hist_weekday_buckets' and enabled
+                    else 0
+                )
+            elif train_config:
+                cfg[key] = 0
+                logging.warning(
+                    f"train_config missing '{key}' and 'use_seq_hist_time'; "
+                    "assuming legacy checkpoint without historical time embeddings")
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing '{key}', using fallback = {cfg[key]}")
             continue
 
         if key in train_config:
@@ -357,12 +384,20 @@ def _batch_to_model_input(
     seq_data: Dict[str, torch.Tensor] = {}
     seq_lens: Dict[str, torch.Tensor] = {}
     seq_time_buckets: Dict[str, torch.Tensor] = {}
+    seq_hist_hours: Dict[str, torch.Tensor] = {}
+    seq_hist_weekdays: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
         B, _, L = device_batch[domain].shape
         seq_time_buckets[domain] = device_batch.get(
             f'{domain}_time_bucket',
+            torch.zeros(B, L, dtype=torch.long, device=device))
+        seq_hist_hours[domain] = device_batch.get(
+            f'{domain}_hist_hour',
+            torch.zeros(B, L, dtype=torch.long, device=device))
+        seq_hist_weekdays[domain] = device_batch.get(
+            f'{domain}_hist_weekday',
             torch.zeros(B, L, dtype=torch.long, device=device))
 
     return ModelInput(
@@ -373,6 +408,8 @@ def _batch_to_model_input(
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
+        seq_hist_hours=seq_hist_hours,
+        seq_hist_weekdays=seq_hist_weekdays,
     )
 
 
