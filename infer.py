@@ -35,6 +35,8 @@ from dataset import (
     NUM_TIME_BUCKETS,
     NUM_HIST_HOUR_BUCKETS,
     NUM_HIST_WEEKDAY_BUCKETS,
+    NUM_RECENT_COUNT_SLOTS,
+    NUM_RECENT_COUNT_BUCKETS,
 )
 from model import PCVRHyFormer, ModelInput
 
@@ -71,6 +73,9 @@ _FALLBACK_MODEL_CFG = {
     'num_time_buckets': NUM_TIME_BUCKETS,
     'num_hist_hour_buckets': NUM_HIST_HOUR_BUCKETS,
     'num_hist_weekday_buckets': NUM_HIST_WEEKDAY_BUCKETS,
+    'num_recent_count_slots': NUM_RECENT_COUNT_SLOTS,
+    'num_recent_count_buckets': NUM_RECENT_COUNT_BUCKETS,
+    'recent_gate_scale': 0.05,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -178,6 +183,30 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing '{key}' and 'use_seq_hist_time'; "
                     "assuming legacy checkpoint without historical time embeddings")
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing '{key}', using fallback = {cfg[key]}")
+            continue
+
+        if key in ('num_recent_count_slots', 'num_recent_count_buckets'):
+            if key in train_config:
+                cfg[key] = train_config[key]
+            elif 'use_recent_count_modulation' in train_config:
+                enabled = bool(train_config['use_recent_count_modulation'])
+                cfg[key] = (
+                    NUM_RECENT_COUNT_SLOTS
+                    if key == 'num_recent_count_slots' and enabled
+                    else NUM_RECENT_COUNT_BUCKETS
+                    if key == 'num_recent_count_buckets' and enabled
+                    else 0
+                )
+            elif train_config:
+                cfg[key] = 0
+                logging.warning(
+                    f"train_config missing '{key}' and "
+                    "'use_recent_count_modulation'; assuming legacy checkpoint "
+                    "without recent-count modulation")
             else:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
@@ -386,6 +415,11 @@ def _batch_to_model_input(
     seq_time_buckets: Dict[str, torch.Tensor] = {}
     seq_hist_hours: Dict[str, torch.Tensor] = {}
     seq_hist_weekdays: Dict[str, torch.Tensor] = {}
+    B0 = device_batch['user_int_feats'].shape[0]
+    recent_count_buckets = device_batch.get(
+        'recent_count_buckets',
+        torch.zeros(B0, 0, 0, dtype=torch.long, device=device),
+    )
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
@@ -410,6 +444,7 @@ def _batch_to_model_input(
         seq_time_buckets=seq_time_buckets,
         seq_hist_hours=seq_hist_hours,
         seq_hist_weekdays=seq_hist_weekdays,
+        recent_count_buckets=recent_count_buckets,
     )
 
 

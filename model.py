@@ -18,6 +18,7 @@ class ModelInput(NamedTuple):
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     seq_hist_hours: dict    # {domain: tensor [B, L]}
     seq_hist_weekdays: dict  # {domain: tensor [B, L]}
+    recent_count_buckets: torch.Tensor  # [B, num_domains, num_windows]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1297,6 +1298,9 @@ class PCVRHyFormer(nn.Module):
         num_time_buckets: int = 65,
         num_hist_hour_buckets: int = 25,
         num_hist_weekday_buckets: int = 8,
+        num_recent_count_slots: int = 12,
+        num_recent_count_buckets: int = 10,
+        recent_gate_scale: float = 0.05,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1318,11 +1322,15 @@ class PCVRHyFormer(nn.Module):
         self.num_time_buckets = num_time_buckets
         self.num_hist_hour_buckets = num_hist_hour_buckets
         self.num_hist_weekday_buckets = num_hist_weekday_buckets
+        self.num_recent_count_slots = int(num_recent_count_slots)
+        self.num_recent_count_buckets = int(num_recent_count_buckets)
+        self.recent_gate_scale = float(recent_gate_scale)
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.recent_gate_stats: Dict[str, torch.Tensor] = {}
 
         # ================== NS Tokens Construction ==================
 
@@ -1486,6 +1494,29 @@ class PCVRHyFormer(nn.Module):
             self.hist_weekday_embedding = nn.Embedding(
                 num_hist_weekday_buckets, d_model, padding_idx=0)
 
+        # ================== Recent Count Weak Modulation (optional) ==================
+        # Slot = domain-window pair. Bucket 0 is reserved for no recent
+        # behavior and is kept as an exact zero vector.
+        if self.num_recent_count_slots > 0 and self.num_recent_count_buckets > 0:
+            self.recent_count_slot_embedding = nn.Embedding(
+                self.num_recent_count_slots * self.num_recent_count_buckets,
+                d_model,
+            )
+            self.recent_ctx_norm = nn.LayerNorm(d_model)
+            recent_gate_hidden = max(d_model // 4, 8)
+            self.recent_gate = nn.Sequential(
+                nn.Linear(d_model, recent_gate_hidden),
+                nn.SiLU(),
+                nn.Linear(recent_gate_hidden, d_model),
+            )
+            nn.init.zeros_(self.recent_gate[-1].weight)
+            nn.init.zeros_(self.recent_gate[-1].bias)
+            logging.info(
+                "Recent count modulation enabled: "
+                f"slots={self.num_recent_count_slots}, "
+                f"buckets={self.num_recent_count_buckets}, "
+                f"gate_scale={self.recent_gate_scale}")
+
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
         self.query_generator = MultiSeqQueryGenerator(
@@ -1581,6 +1612,11 @@ class PCVRHyFormer(nn.Module):
         if self.num_hist_weekday_buckets > 0:
             nn.init.xavier_normal_(self.hist_weekday_embedding.weight.data)
             self.hist_weekday_embedding.weight.data[0, :] = 0
+        if self.num_recent_count_slots > 0 and self.num_recent_count_buckets > 0:
+            nn.init.xavier_normal_(self.recent_count_slot_embedding.weight.data)
+            for slot in range(self.num_recent_count_slots):
+                bucket0 = slot * self.num_recent_count_buckets
+                self.recent_count_slot_embedding.weight.data[bucket0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1657,6 +1693,8 @@ class PCVRHyFormer(nn.Module):
         if self.num_hist_hour_buckets > 0:
             skip_count += 1
         if self.num_hist_weekday_buckets > 0:
+            skip_count += 1
+        if self.num_recent_count_slots > 0 and self.num_recent_count_buckets > 0:
             skip_count += 1
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
@@ -1784,6 +1822,76 @@ class PCVRHyFormer(nn.Module):
             )
         return F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
 
+    def _recent_count_modulation_enabled(self) -> bool:
+        return (
+            self.num_recent_count_slots > 0
+            and self.num_recent_count_buckets > 0
+            and hasattr(self, 'recent_count_slot_embedding')
+        )
+
+    def _build_recent_context(
+        self,
+        recent_count_buckets: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Build one recent-activity context vector from slot-specific buckets."""
+        B = recent_count_buckets.shape[0]
+        bucket_ids = recent_count_buckets.reshape(B, -1).long()
+
+        if bucket_ids.shape[1] < self.num_recent_count_slots:
+            pad = bucket_ids.new_zeros(
+                B,
+                self.num_recent_count_slots - bucket_ids.shape[1],
+            )
+            bucket_ids = torch.cat([bucket_ids, pad], dim=1)
+        elif bucket_ids.shape[1] > self.num_recent_count_slots:
+            bucket_ids = bucket_ids[:, :self.num_recent_count_slots]
+
+        bucket_ids = bucket_ids.clamp(0, self.num_recent_count_buckets - 1)
+        slot_offsets = (
+            torch.arange(
+                self.num_recent_count_slots,
+                device=bucket_ids.device,
+                dtype=bucket_ids.dtype,
+            )
+            * self.num_recent_count_buckets
+        )
+        slot_bucket_ids = bucket_ids + slot_offsets.unsqueeze(0)
+        slot_emb = self.recent_count_slot_embedding(slot_bucket_ids)
+        active_mask = (bucket_ids != 0).unsqueeze(-1).to(slot_emb.dtype)
+        recent_ctx = (slot_emb * active_mask).sum(dim=1)
+        recent_ctx = self.recent_ctx_norm(recent_ctx)
+        return recent_ctx, bucket_ids
+
+    def _modulate_user_ns_with_recent_counts(
+        self,
+        user_ns: torch.Tensor,
+        recent_count_buckets: torch.Tensor,
+    ) -> torch.Tensor:
+        """Weakly modulate user NS tokens with recent activity buckets."""
+        if not self._recent_count_modulation_enabled():
+            self.recent_gate_stats = {}
+            return user_ns
+
+        recent_count_buckets = recent_count_buckets.to(device=user_ns.device)
+        recent_ctx, bucket_ids = self._build_recent_context(recent_count_buckets)
+        raw_gate = self.recent_gate(recent_ctx)
+        gate_delta = self.recent_gate_scale * torch.tanh(raw_gate)
+        gate = 1.0 + gate_delta
+
+        if self.training:
+            active_slots = (bucket_ids != 0).detach()
+            self.recent_gate_stats = {
+                'gate': gate.detach(),
+                'gate_delta': gate_delta.detach(),
+                'recent_ctx': recent_ctx.detach(),
+                'active_slots': active_slots,
+                'bucket_ids': bucket_ids.detach(),
+            }
+        else:
+            self.recent_gate_stats = {}
+
+        return user_ns * gate.unsqueeze(1)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1791,6 +1899,10 @@ class PCVRHyFormer(nn.Module):
             inputs.user_int_feats,
             dense_feats=inputs.user_dense_feats,
         )   # (B, num_user_groups, D)
+        user_ns = self._modulate_user_ns_with_recent_counts(
+            user_ns,
+            inputs.recent_count_buckets,
+        )
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
         ns_parts = [user_ns]
@@ -1838,6 +1950,10 @@ class PCVRHyFormer(nn.Module):
         user_ns = self.user_ns_tokenizer(
             inputs.user_int_feats,
             dense_feats=inputs.user_dense_feats,
+        )
+        user_ns = self._modulate_user_ns_with_recent_counts(
+            user_ns,
+            inputs.recent_count_buckets,
         )
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 

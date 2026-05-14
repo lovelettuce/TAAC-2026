@@ -198,6 +198,39 @@ UNIX_EPOCH_WEEKDAY_OFFSET = 4  # 1970-01-01 is Thursday when Monday=0.
 NUM_HIST_HOUR_BUCKETS = 25     # 0=padding, 1..24=hour 0..23
 NUM_HIST_WEEKDAY_BUCKETS = 8   # 0=padding, 1..7=Monday..Sunday
 
+# User-side recent activity count buckets. Each domain uses three
+# domain-specific upper bounds, and counts are computed on adjacent intervals:
+#   seq_a/seq_b: 0~24h, 24h~7d, 7d~30d
+#   seq_c:       0~7d,  7d~30d, 30d~90d
+#   seq_d:       0~1h,  1h~6h,  6h~24h
+RECENT_COUNT_DEFAULT_WINDOW_SECONDS = np.array([
+    SECONDS_PER_DAY,
+    7 * SECONDS_PER_DAY,
+    30 * SECONDS_PER_DAY,
+], dtype=np.int64)
+RECENT_COUNT_DOMAIN_WINDOW_SECONDS = {
+    'seq_a': RECENT_COUNT_DEFAULT_WINDOW_SECONDS,
+    'seq_b': RECENT_COUNT_DEFAULT_WINDOW_SECONDS,
+    'seq_c': np.array([
+        7 * SECONDS_PER_DAY,
+        30 * SECONDS_PER_DAY,
+        90 * SECONDS_PER_DAY,
+    ], dtype=np.int64),
+    'seq_d': np.array([
+        SECONDS_PER_HOUR,
+        6 * SECONDS_PER_HOUR,
+        SECONDS_PER_DAY,
+    ], dtype=np.int64),
+}
+RECENT_COUNT_BUCKET_BOUNDARIES = np.array(
+    [1, 2, 3, 4, 7, 15, 31, 63],
+    dtype=np.int64,
+)
+NUM_RECENT_COUNT_DOMAINS = 4
+NUM_RECENT_COUNT_WINDOWS = len(RECENT_COUNT_DEFAULT_WINDOW_SECONDS)
+NUM_RECENT_COUNT_SLOTS = NUM_RECENT_COUNT_DOMAINS * NUM_RECENT_COUNT_WINDOWS
+NUM_RECENT_COUNT_BUCKETS = len(RECENT_COUNT_BUCKET_BOUNDARIES) + 2
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -321,6 +354,10 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_seq_ts = {}
         self._buf_seq_td = {}
         self._buf_seq_lens = {}
+        self._buf_recent_count_buckets = np.zeros(
+            (B, len(self.seq_domains), NUM_RECENT_COUNT_WINDOWS),
+            dtype=np.int64,
+        )
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
@@ -852,7 +889,10 @@ class PCVRParquetDataset(IterableDataset):
             result['user_id'] = user_ids
 
         # ---- Sequence features: fused padding directly into the 3D buffer ----
-        for domain in self.seq_domains:
+        recent_count_buckets = self._buf_recent_count_buckets[:B]
+        recent_count_buckets[:] = 0
+        sample_ts = timestamps.reshape(-1, 1)
+        for domain_idx, domain in enumerate(self.seq_domains):
             max_len = self._seq_maxlen[domain]
             side_plan, ts_ci = self._seq_plan[domain]
 
@@ -911,7 +951,7 @@ class PCVRParquetDataset(IterableDataset):
                 valid_ts = ts_padded > 0
 
                 time_diff = self._buf_seq_td[domain][:B]
-                np.subtract(timestamps.reshape(-1, 1), ts_padded, out=time_diff)
+                np.subtract(sample_ts, ts_padded, out=time_diff)
                 np.maximum(time_diff, 0, out=time_diff)
                 # np.searchsorted can return len(boundaries) for very large
                 # deltas; clip before +1 so ids stay inside the embedding.
@@ -939,10 +979,39 @@ class PCVRParquetDataset(IterableDataset):
                 hist_weekday += 1
                 hist_weekday[~valid_ts] = 0
 
+                valid_hist = valid_ts & (ts_padded < sample_ts)
+                window_seconds_list = RECENT_COUNT_DOMAIN_WINDOW_SECONDS.get(
+                    domain,
+                    RECENT_COUNT_DEFAULT_WINDOW_SECONDS,
+                )
+                lower_seconds = 0
+                for win_idx, upper_seconds in enumerate(window_seconds_list):
+                    counts = (
+                        valid_hist
+                        & (time_diff > int(lower_seconds))
+                        & (time_diff <= int(upper_seconds))
+                    ).sum(axis=1)
+                    bucket_ids = np.searchsorted(
+                        RECENT_COUNT_BUCKET_BOUNDARIES,
+                        counts,
+                        side='left',
+                    ) + 1
+                    bucket_ids[counts <= 0] = 0
+                    np.clip(
+                        bucket_ids,
+                        0,
+                        NUM_RECENT_COUNT_BUCKETS - 1,
+                        out=bucket_ids,
+                    )
+                    recent_count_buckets[:, domain_idx, win_idx] = bucket_ids
+                    lower_seconds = int(upper_seconds)
+
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
             result[f'{domain}_hist_hour'] = torch.from_numpy(hist_hour.copy())
             result[f'{domain}_hist_weekday'] = torch.from_numpy(hist_weekday.copy())
 
+        result['recent_count_buckets'] = torch.from_numpy(
+            recent_count_buckets.copy())
         return result
 
 

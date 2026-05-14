@@ -145,6 +145,43 @@ class PCVRHyFormerRankingTrainer:
             f"grad_clip_every_n_steps={self.grad_clip_every_n_steps}, "
             f"empty_cache_after_eval={self.empty_cache_after_eval}")
 
+    def _get_recent_gate_stats(self) -> Optional[Dict[str, float]]:
+        """Return scalar diagnostics from the latest recent-count gate pass."""
+        gate_tensors = getattr(self.model, 'recent_gate_stats', None)
+        if not gate_tensors:
+            return None
+
+        gate = gate_tensors.get('gate')
+        gate_delta = gate_tensors.get('gate_delta')
+        recent_ctx = gate_tensors.get('recent_ctx')
+        active_slots = gate_tensors.get('active_slots')
+        bucket_ids = gate_tensors.get('bucket_ids')
+        if gate is None or gate_delta is None or active_slots is None:
+            return None
+
+        gate_f = gate.float()
+        delta_f = gate_delta.float()
+        active_f = active_slots.float()
+        stats = {
+            'gate_mean': gate_f.mean().item(),
+            'gate_std': gate_f.std(unbiased=False).item(),
+            'gate_min': gate_f.min().item(),
+            'gate_max': gate_f.max().item(),
+            'delta_abs_mean': delta_f.abs().mean().item(),
+            'active_slot_rate': active_f.mean().item(),
+            'active_slot_count': active_f.sum(dim=1).mean().item(),
+        }
+        if recent_ctx is not None:
+            stats['ctx_norm_mean'] = recent_ctx.float().norm(dim=-1).mean().item()
+        if bucket_ids is not None:
+            nonzero_bucket = bucket_ids[bucket_ids > 0].float()
+            stats['bucket_nonzero_mean'] = (
+                nonzero_bucket.mean().item()
+                if nonzero_bucket.numel() > 0
+                else 0.0
+            )
+        return stats
+
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
         ``global_step2500.layer=2.head=4.hidden=64[.best_model]``.
@@ -358,7 +395,32 @@ class PCVRHyFormerRankingTrainer:
                     loss_value = (log_loss_sum / log_loss_count).item()
                     if self.writer:
                         self.writer.add_scalar('Loss/train', loss_value, total_step)
-                    train_pbar.set_postfix({"loss": f"{loss_value:.4f}"})
+                    postfix = {"loss": f"{loss_value:.4f}"}
+                    recent_stats = self._get_recent_gate_stats()
+                    if recent_stats:
+                        postfix["rgate"] = f"{recent_stats['gate_mean']:.4f}"
+                        postfix["ractive"] = f"{recent_stats['active_slot_count']:.2f}"
+                        logging.info(
+                            "RecentCountGate "
+                            f"step={total_step} "
+                            f"gate_mean={recent_stats['gate_mean']:.6f} "
+                            f"gate_std={recent_stats['gate_std']:.6f} "
+                            f"gate_min={recent_stats['gate_min']:.6f} "
+                            f"gate_max={recent_stats['gate_max']:.6f} "
+                            f"delta_abs_mean={recent_stats['delta_abs_mean']:.6f} "
+                            f"active_slot_rate={recent_stats['active_slot_rate']:.6f} "
+                            f"active_slot_count={recent_stats['active_slot_count']:.6f} "
+                            f"ctx_norm_mean={recent_stats.get('ctx_norm_mean', 0.0):.6f} "
+                            f"bucket_nonzero_mean={recent_stats.get('bucket_nonzero_mean', 0.0):.6f}"
+                        )
+                        if self.writer:
+                            for name, value in recent_stats.items():
+                                self.writer.add_scalar(
+                                    f"RecentCountGate/{name}",
+                                    value,
+                                    total_step,
+                                )
+                    train_pbar.set_postfix(postfix)
                     log_loss_sum = loss_tensor.new_zeros(())
                     log_loss_count = 0
 
@@ -448,6 +510,11 @@ class PCVRHyFormerRankingTrainer:
         seq_time_buckets: Dict[str, torch.Tensor] = {}
         seq_hist_hours: Dict[str, torch.Tensor] = {}
         seq_hist_weekdays: Dict[str, torch.Tensor] = {}
+        B0 = device_batch['user_int_feats'].shape[0]
+        recent_count_buckets = device_batch.get(
+            'recent_count_buckets',
+            torch.zeros(B0, 0, 0, dtype=torch.long, device=self.device),
+        )
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -472,6 +539,7 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets=seq_time_buckets,
             seq_hist_hours=seq_hist_hours,
             seq_hist_weekdays=seq_hist_weekdays,
+            recent_count_buckets=recent_count_buckets,
         )
 
     def _train_step(self, batch: Dict[str, Any], total_step: int) -> torch.Tensor:

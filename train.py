@@ -28,6 +28,8 @@ from dataset import (
     NUM_TIME_BUCKETS,
     NUM_HIST_HOUR_BUCKETS,
     NUM_HIST_WEEKDAY_BUCKETS,
+    NUM_RECENT_COUNT_SLOTS,
+    NUM_RECENT_COUNT_BUCKETS,
 )
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
@@ -168,6 +170,15 @@ def parse_args() -> argparse.Namespace:
                         help='Enable historical hour/weekday embeddings on sequence tokens')
     parser.add_argument('--no_seq_hist_time', dest='use_seq_hist_time', action='store_false',
                         help='Disable historical hour/weekday embeddings on sequence tokens')
+    parser.add_argument('--use_recent_count_modulation', action='store_true', default=True,
+                        help='Enable user-side recent-count weak modulation on user NS tokens')
+    parser.add_argument('--no_recent_count_modulation',
+                        dest='use_recent_count_modulation',
+                        action='store_false',
+                        help='Disable user-side recent-count weak modulation')
+    parser.add_argument('--recent_gate_scale', type=float, default=0.05,
+                        help='Scale for recent-count gate: user_ns *= '
+                             '(1 + scale * tanh(gate(ctx)))')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -366,6 +377,11 @@ def main() -> None:
             NUM_HIST_HOUR_BUCKETS if args.use_seq_hist_time else 0),
         "num_hist_weekday_buckets": (
             NUM_HIST_WEEKDAY_BUCKETS if args.use_seq_hist_time else 0),
+        "num_recent_count_slots": (
+            NUM_RECENT_COUNT_SLOTS if args.use_recent_count_modulation else 0),
+        "num_recent_count_buckets": (
+            NUM_RECENT_COUNT_BUCKETS if args.use_recent_count_modulation else 0),
+        "recent_gate_scale": args.recent_gate_scale,
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
@@ -375,6 +391,8 @@ def main() -> None:
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
     }
+    train_config['num_recent_count_slots'] = model_args['num_recent_count_slots']
+    train_config['num_recent_count_buckets'] = model_args['num_recent_count_buckets']
 
     model = PCVRHyFormer(**model_args).to(args.device)
 
