@@ -14,7 +14,7 @@ import json
 import argparse
 import logging
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import torch
 
@@ -28,6 +28,8 @@ from dataset import (
     NUM_TIME_BUCKETS,
     NUM_HIST_HOUR_BUCKETS,
     NUM_HIST_WEEKDAY_BUCKETS,
+    DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC,
+    parse_domain_fid_map,
 )
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
@@ -98,6 +100,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--recent_behavior_k', type=int, default=5,
+                        help='Number of most recent cross-domain historical '
+                             'behaviors added to the user dense token. '
+                             'Use <=0 to disable.')
+    parser.add_argument('--recent_behavior_item_fids', type=str,
+                        default=DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC,
+                        help='Per-domain object/item fid map for recent behavior '
+                             'features, format: seq_a:38,seq_b:69,...')
+    parser.add_argument('--recent_behavior_item_hash_size', type=int, default=1000000,
+                        help='Hash bucket size for recent behavior object/item ids. '
+                             'Use <=0 to disable item-id embedding while keeping '
+                             'domain/time embeddings.')
+    parser.add_argument('--recent_behavior_dropout', type=float, default=0.2,
+                        help='Dropout applied to the pooled recent behavior token '
+                             'before adding it to the user dense token.')
+    parser.add_argument('--recent_behavior_gate_init', type=float, default=-2.0,
+                        help='Initial logit of the learnable recent behavior gate. '
+                             'The residual scale is sigmoid(value); -2.0 is about 0.12.')
     parser.add_argument('--neg_keep_prob', type=float, default=None,
                         help='Probability of keeping each raw negative training example. '
                              'Positive examples and validation data are always kept. '
@@ -287,6 +307,16 @@ def main() -> None:
             seq_max_lens[k.strip()] = int(v.strip())
         logging.info(f"Seq max_lens override: {seq_max_lens}")
 
+    recent_behavior_k = max(0, int(args.recent_behavior_k))
+    recent_behavior_item_fids: Dict[str, int] = parse_domain_fid_map(
+        args.recent_behavior_item_fids)
+    logging.info(
+        f"Recent behavior summary: k={recent_behavior_k}, "
+        f"item_fids={recent_behavior_item_fids}, "
+        f"item_hash_size={args.recent_behavior_item_hash_size}, "
+        f"dropout={args.recent_behavior_dropout}, "
+        f"gate_init={args.recent_behavior_gate_init}")
+
     logging.info("Using Parquet data format (IterableDataset)")
     train_loader, valid_loader, pcvr_dataset = get_pcvr_data(
         data_dir=args.data_dir,
@@ -301,10 +331,22 @@ def main() -> None:
         seed=args.seed,
         seq_max_lens=seq_max_lens,
         neg_keep_prob=args.neg_keep_prob,
+        recent_behavior_k=recent_behavior_k,
+        recent_behavior_item_fids=recent_behavior_item_fids,
     )
     effective_neg_keep_prob = float(pcvr_dataset.neg_keep_prob)
     train_config = vars(args).copy()
     train_config['neg_keep_prob'] = effective_neg_keep_prob
+    train_config['recent_behavior_k'] = recent_behavior_k
+    train_config['recent_behavior_num_time_buckets'] = (
+        NUM_TIME_BUCKETS if recent_behavior_k > 0 else 0)
+    train_config['recent_behavior_item_hash_size'] = (
+        max(0, int(args.recent_behavior_item_hash_size))
+        if recent_behavior_k > 0 else 0)
+    train_config['recent_behavior_dropout'] = (
+        float(args.recent_behavior_dropout) if recent_behavior_k > 0 else 0.0)
+    train_config['recent_behavior_gate_init'] = (
+        float(args.recent_behavior_gate_init) if recent_behavior_k > 0 else None)
 
     # ---- NS groups ----
     if args.ns_groups_json and os.path.exists(args.ns_groups_json):
@@ -371,6 +413,10 @@ def main() -> None:
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
+        "recent_behavior_num_time_buckets": train_config['recent_behavior_num_time_buckets'],
+        "recent_behavior_item_hash_size": train_config['recent_behavior_item_hash_size'],
+        "recent_behavior_dropout": train_config['recent_behavior_dropout'],
+        "recent_behavior_gate_init": train_config['recent_behavior_gate_init'],
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
