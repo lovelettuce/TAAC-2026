@@ -35,6 +35,7 @@ from dataset import (
     NUM_TIME_BUCKETS,
     NUM_HIST_HOUR_BUCKETS,
     NUM_HIST_WEEKDAY_BUCKETS,
+    NUM_EXPOSURE_HOUR_BUCKETS,
     DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC,
     parse_domain_fid_map,
 )
@@ -73,6 +74,7 @@ _FALLBACK_MODEL_CFG = {
     'num_time_buckets': NUM_TIME_BUCKETS,
     'num_hist_hour_buckets': NUM_HIST_HOUR_BUCKETS,
     'num_hist_weekday_buckets': NUM_HIST_WEEKDAY_BUCKETS,
+    'num_exposure_hour_buckets': NUM_EXPOSURE_HOUR_BUCKETS,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -185,6 +187,26 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing '{key}' and 'use_seq_hist_time'; "
                     "assuming legacy checkpoint without historical time embeddings")
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing '{key}', using fallback = {cfg[key]}")
+            continue
+
+        if key == 'num_exposure_hour_buckets':
+            if key in train_config:
+                cfg[key] = train_config[key]
+            elif 'use_seq_exposure_hour' in train_config:
+                cfg[key] = (
+                    NUM_EXPOSURE_HOUR_BUCKETS
+                    if bool(train_config['use_seq_exposure_hour'])
+                    else 0
+                )
+            elif train_config:
+                cfg[key] = 0
+                logging.warning(
+                    "train_config missing exposure-hour settings; "
+                    "assuming legacy checkpoint without exposure-hour embeddings")
             else:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
@@ -452,6 +474,7 @@ def _batch_to_model_input(
     seq_time_buckets: Dict[str, torch.Tensor] = {}
     seq_hist_hours: Dict[str, torch.Tensor] = {}
     seq_hist_weekdays: Dict[str, torch.Tensor] = {}
+    seq_exposure_hours: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
@@ -464,6 +487,9 @@ def _batch_to_model_input(
             torch.zeros(B, L, dtype=torch.long, device=device))
         seq_hist_weekdays[domain] = device_batch.get(
             f'{domain}_hist_weekday',
+            torch.zeros(B, L, dtype=torch.long, device=device))
+        seq_exposure_hours[domain] = device_batch.get(
+            f'{domain}_exposure_hour',
             torch.zeros(B, L, dtype=torch.long, device=device))
 
     B = device_batch['user_int_feats'].shape[0]
@@ -487,6 +513,7 @@ def _batch_to_model_input(
         seq_time_buckets=seq_time_buckets,
         seq_hist_hours=seq_hist_hours,
         seq_hist_weekdays=seq_hist_weekdays,
+        seq_exposure_hours=seq_exposure_hours,
         recent_behavior_domain_ids=recent_domain_ids,
         recent_behavior_time_bucket_ids=recent_time_bucket_ids,
         recent_behavior_item_ids=recent_item_ids,

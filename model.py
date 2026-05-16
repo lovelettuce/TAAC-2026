@@ -18,6 +18,7 @@ class ModelInput(NamedTuple):
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     seq_hist_hours: dict    # {domain: tensor [B, L]}
     seq_hist_weekdays: dict  # {domain: tensor [B, L]}
+    seq_exposure_hours: dict  # {domain: tensor [B, L]}
     recent_behavior_domain_ids: torch.Tensor  # [B, K], 0=padding
     recent_behavior_time_bucket_ids: torch.Tensor  # [B, K], 0=padding
     recent_behavior_item_ids: torch.Tensor  # [B, K], raw object/item ids
@@ -1300,6 +1301,7 @@ class PCVRHyFormer(nn.Module):
         num_time_buckets: int = 65,
         num_hist_hour_buckets: int = 25,
         num_hist_weekday_buckets: int = 8,
+        num_exposure_hour_buckets: int = 25,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1325,6 +1327,7 @@ class PCVRHyFormer(nn.Module):
         self.num_time_buckets = num_time_buckets
         self.num_hist_hour_buckets = num_hist_hour_buckets
         self.num_hist_weekday_buckets = num_hist_weekday_buckets
+        self.num_exposure_hour_buckets = num_exposure_hour_buckets
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1503,6 +1506,9 @@ class PCVRHyFormer(nn.Module):
         if num_hist_weekday_buckets > 0:
             self.hist_weekday_embedding = nn.Embedding(
                 num_hist_weekday_buckets, d_model, padding_idx=0)
+        if num_exposure_hour_buckets > 0:
+            self.exposure_hour_embedding = nn.Embedding(
+                num_exposure_hour_buckets, d_model, padding_idx=0)
 
         # ================== Recent Cross-Domain Behavior Summary ==================
         if self.use_recent_behavior:
@@ -1617,6 +1623,9 @@ class PCVRHyFormer(nn.Module):
         if self.num_hist_weekday_buckets > 0:
             nn.init.xavier_normal_(self.hist_weekday_embedding.weight.data)
             self.hist_weekday_embedding.weight.data[0, :] = 0
+        if self.num_exposure_hour_buckets > 0:
+            nn.init.xavier_normal_(self.exposure_hour_embedding.weight.data)
+            self.exposure_hour_embedding.weight.data[0, :] = 0
         if self.use_recent_behavior:
             nn.init.xavier_normal_(self.recent_behavior_domain_embedding.weight.data)
             self.recent_behavior_domain_embedding.weight.data[0, :] = 0
@@ -1702,6 +1711,8 @@ class PCVRHyFormer(nn.Module):
             skip_count += 1
         if self.num_hist_weekday_buckets > 0:
             skip_count += 1
+        if self.num_exposure_hour_buckets > 0:
+            skip_count += 1
         if self.use_recent_behavior:
             # Keep low-cardinality recent behavior type/time embeddings stable,
             # but apply the same cold-restart policy to the high-cardinality
@@ -1750,6 +1761,7 @@ class PCVRHyFormer(nn.Module):
         time_bucket_ids: torch.Tensor,
         hist_hour_ids: torch.Tensor,
         hist_weekday_ids: torch.Tensor,
+        exposure_hour_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
         B, S, L = seq.shape
@@ -1775,6 +1787,8 @@ class PCVRHyFormer(nn.Module):
             token_emb = token_emb + self.hist_hour_embedding(hist_hour_ids)
         if self.num_hist_weekday_buckets > 0:
             token_emb = token_emb + self.hist_weekday_embedding(hist_weekday_ids)
+        if self.num_exposure_hour_buckets > 0:
+            token_emb = token_emb + self.exposure_hour_embedding(exposure_hour_ids)
 
         return token_emb
 
@@ -1930,7 +1944,8 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
                 inputs.seq_hist_hours[domain],
-                inputs.seq_hist_weekdays[domain])
+                inputs.seq_hist_weekdays[domain],
+                inputs.seq_exposure_hours[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
@@ -1987,7 +2002,8 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
                 inputs.seq_hist_hours[domain],
-                inputs.seq_hist_weekdays[domain])
+                inputs.seq_hist_weekdays[domain],
+                inputs.seq_exposure_hours[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)

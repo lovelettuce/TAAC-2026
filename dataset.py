@@ -234,6 +234,7 @@ SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 UNIX_EPOCH_WEEKDAY_OFFSET = 4  # 1970-01-01 is Thursday when Monday=0.
 NUM_HIST_HOUR_BUCKETS = 25     # 0=padding, 1..24=hour 0..23
 NUM_HIST_WEEKDAY_BUCKETS = 8   # 0=padding, 1..7=Monday..Sunday
+NUM_EXPOSURE_HOUR_BUCKETS = 25  # 0=padding, 1..24=exposure hour 0..23
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -364,6 +365,7 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_seq_tb = {}
         self._buf_seq_hist_hour = {}
         self._buf_seq_hist_weekday = {}
+        self._buf_seq_exposure_hour = {}
         self._buf_seq_ts = {}
         self._buf_seq_td = {}
         self._buf_seq_lens = {}
@@ -380,6 +382,7 @@ class PCVRParquetDataset(IterableDataset):
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_hist_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_hist_weekday[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_exposure_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_ts[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
@@ -929,6 +932,11 @@ class PCVRParquetDataset(IterableDataset):
             batch, labels, timestamps)
         B = batch.num_rows
 
+        exposure_hour_ids = np.remainder(timestamps, SECONDS_PER_DAY)
+        np.floor_divide(exposure_hour_ids, SECONDS_PER_HOUR, out=exposure_hour_ids)
+        exposure_hour_ids += 1
+        exposure_hour_ids[timestamps <= 0] = 0
+
         user_ids = (
             batch.column(self._col_idx['user_id']).to_pylist()
             if self.include_metadata else None
@@ -1053,9 +1061,15 @@ class PCVRParquetDataset(IterableDataset):
             time_bucket = self._buf_seq_tb[domain][:B]
             hist_hour = self._buf_seq_hist_hour[domain][:B]
             hist_weekday = self._buf_seq_hist_weekday[domain][:B]
+            exposure_hour = self._buf_seq_exposure_hour[domain][:B]
             time_bucket[:] = 0
             hist_hour[:] = 0
             hist_weekday[:] = 0
+            exposure_hour[:] = 0
+            if B > 0:
+                valid_tokens = np.arange(max_len).reshape(1, -1) < lengths.reshape(-1, 1)
+                exposure_hour[:] = exposure_hour_ids.reshape(-1, 1)
+                exposure_hour[~valid_tokens] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_padded = self._buf_seq_ts[domain][:B]
@@ -1106,6 +1120,7 @@ class PCVRParquetDataset(IterableDataset):
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
             result[f'{domain}_hist_hour'] = torch.from_numpy(hist_hour.copy())
             result[f'{domain}_hist_weekday'] = torch.from_numpy(hist_weekday.copy())
+            result[f'{domain}_exposure_hour'] = torch.from_numpy(exposure_hour.copy())
 
         if self.recent_behavior_k > 0:
             recent_domains, recent_time_buckets, recent_items = (

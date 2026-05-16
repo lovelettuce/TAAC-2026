@@ -28,6 +28,7 @@ from dataset import (
     NUM_TIME_BUCKETS,
     NUM_HIST_HOUR_BUCKETS,
     NUM_HIST_WEEKDAY_BUCKETS,
+    NUM_EXPOSURE_HOUR_BUCKETS,
     DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC,
     parse_domain_fid_map,
 )
@@ -188,6 +189,10 @@ def parse_args() -> argparse.Namespace:
                         help='Enable historical hour/weekday embeddings on sequence tokens')
     parser.add_argument('--no_seq_hist_time', dest='use_seq_hist_time', action='store_false',
                         help='Disable historical hour/weekday embeddings on sequence tokens')
+    parser.add_argument('--use_seq_exposure_hour', action='store_true', default=True,
+                        help='Enable exposure timestamp hour-in-day embeddings on sequence tokens')
+    parser.add_argument('--no_seq_exposure_hour', dest='use_seq_exposure_hour', action='store_false',
+                        help='Disable exposure timestamp hour-in-day embeddings on sequence tokens')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -347,6 +352,8 @@ def main() -> None:
         float(args.recent_behavior_dropout) if recent_behavior_k > 0 else 0.0)
     train_config['recent_behavior_gate_init'] = (
         float(args.recent_behavior_gate_init) if recent_behavior_k > 0 else None)
+    train_config['num_exposure_hour_buckets'] = (
+        NUM_EXPOSURE_HOUR_BUCKETS if args.use_seq_exposure_hour else 0)
 
     # ---- NS groups ----
     if args.ns_groups_json and os.path.exists(args.ns_groups_json):
@@ -408,6 +415,7 @@ def main() -> None:
             NUM_HIST_HOUR_BUCKETS if args.use_seq_hist_time else 0),
         "num_hist_weekday_buckets": (
             NUM_HIST_WEEKDAY_BUCKETS if args.use_seq_hist_time else 0),
+        "num_exposure_hour_buckets": train_config['num_exposure_hour_buckets'],
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,

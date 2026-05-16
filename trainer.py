@@ -448,6 +448,7 @@ class PCVRHyFormerRankingTrainer:
         seq_time_buckets: Dict[str, torch.Tensor] = {}
         seq_hist_hours: Dict[str, torch.Tensor] = {}
         seq_hist_weekdays: Dict[str, torch.Tensor] = {}
+        seq_exposure_hours: Dict[str, torch.Tensor] = {}
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -461,6 +462,9 @@ class PCVRHyFormerRankingTrainer:
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
             seq_hist_weekdays[domain] = device_batch.get(
                 f'{domain}_hist_weekday',
+                torch.zeros(B, L, dtype=torch.long, device=self.device))
+            seq_exposure_hours[domain] = device_batch.get(
+                f'{domain}_exposure_hour',
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
         B = device_batch['user_int_feats'].shape[0]
         recent_domain_ids = device_batch.get(
@@ -482,6 +486,7 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets=seq_time_buckets,
             seq_hist_hours=seq_hist_hours,
             seq_hist_weekdays=seq_hist_weekdays,
+            seq_exposure_hours=seq_exposure_hours,
             recent_behavior_domain_ids=recent_domain_ids,
             recent_behavior_time_bucket_ids=recent_time_bucket_ids,
             recent_behavior_item_ids=recent_item_ids,
