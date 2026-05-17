@@ -18,10 +18,6 @@ class ModelInput(NamedTuple):
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     seq_hist_hours: dict    # {domain: tensor [B, L]}
     seq_hist_weekdays: dict  # {domain: tensor [B, L]}
-    seq_exposure_hours: dict  # {domain: tensor [B, L]}
-    recent_behavior_domain_ids: torch.Tensor  # [B, K], 0=padding
-    recent_behavior_time_bucket_ids: torch.Tensor  # [B, K], 0=padding
-    recent_behavior_item_ids: torch.Tensor  # [B, K], raw object/item ids
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1301,16 +1297,11 @@ class PCVRHyFormer(nn.Module):
         num_time_buckets: int = 65,
         num_hist_hour_buckets: int = 25,
         num_hist_weekday_buckets: int = 8,
-        num_exposure_hour_buckets: int = 25,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
-        recent_behavior_num_time_buckets: int = 0,
-        recent_behavior_item_hash_size: int = 0,
-        recent_behavior_dropout: float = 0.0,
-        recent_behavior_gate_init: Optional[float] = None,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1327,23 +1318,11 @@ class PCVRHyFormer(nn.Module):
         self.num_time_buckets = num_time_buckets
         self.num_hist_hour_buckets = num_hist_hour_buckets
         self.num_hist_weekday_buckets = num_hist_weekday_buckets
-        self.num_exposure_hour_buckets = num_exposure_hour_buckets
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
-        self.recent_behavior_num_time_buckets = recent_behavior_num_time_buckets
-        self.recent_behavior_item_hash_size = max(0, int(recent_behavior_item_hash_size))
-        self.use_recent_behavior = recent_behavior_num_time_buckets > 0
-        self.recent_behavior_dropout_rate = float(recent_behavior_dropout)
-        if not 0.0 <= self.recent_behavior_dropout_rate < 1.0:
-            raise ValueError(
-                "recent_behavior_dropout must be in [0, 1), "
-                f"got {recent_behavior_dropout}")
-        self.use_recent_behavior_gate = (
-            self.use_recent_behavior and recent_behavior_gate_init is not None
-        )
 
         # ================== NS Tokens Construction ==================
 
@@ -1506,27 +1485,6 @@ class PCVRHyFormer(nn.Module):
         if num_hist_weekday_buckets > 0:
             self.hist_weekday_embedding = nn.Embedding(
                 num_hist_weekday_buckets, d_model, padding_idx=0)
-        if num_exposure_hour_buckets > 0:
-            self.exposure_hour_embedding = nn.Embedding(
-                num_exposure_hour_buckets, d_model, padding_idx=0)
-
-        # ================== Recent Cross-Domain Behavior Summary ==================
-        if self.use_recent_behavior:
-            self.recent_behavior_domain_embedding = nn.Embedding(
-                self.num_sequences + 1, d_model, padding_idx=0)
-            self.recent_behavior_time_embedding = nn.Embedding(
-                recent_behavior_num_time_buckets, d_model, padding_idx=0)
-            if self.recent_behavior_item_hash_size > 0:
-                self.recent_behavior_item_embedding = nn.Embedding(
-                    self.recent_behavior_item_hash_size + 1,
-                    d_model,
-                    padding_idx=0,
-                )
-            self.recent_behavior_dropout = nn.Dropout(
-                self.recent_behavior_dropout_rate)
-            if self.use_recent_behavior_gate:
-                self.recent_behavior_gate = nn.Parameter(
-                    torch.tensor(float(recent_behavior_gate_init)))
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1623,17 +1581,6 @@ class PCVRHyFormer(nn.Module):
         if self.num_hist_weekday_buckets > 0:
             nn.init.xavier_normal_(self.hist_weekday_embedding.weight.data)
             self.hist_weekday_embedding.weight.data[0, :] = 0
-        if self.num_exposure_hour_buckets > 0:
-            nn.init.xavier_normal_(self.exposure_hour_embedding.weight.data)
-            self.exposure_hour_embedding.weight.data[0, :] = 0
-        if self.use_recent_behavior:
-            nn.init.xavier_normal_(self.recent_behavior_domain_embedding.weight.data)
-            self.recent_behavior_domain_embedding.weight.data[0, :] = 0
-            nn.init.xavier_normal_(self.recent_behavior_time_embedding.weight.data)
-            self.recent_behavior_time_embedding.weight.data[0, :] = 0
-            if self.recent_behavior_item_hash_size > 0:
-                nn.init.xavier_normal_(self.recent_behavior_item_embedding.weight.data)
-                self.recent_behavior_item_embedding.weight.data[0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1711,25 +1658,6 @@ class PCVRHyFormer(nn.Module):
             skip_count += 1
         if self.num_hist_weekday_buckets > 0:
             skip_count += 1
-        if self.num_exposure_hour_buckets > 0:
-            skip_count += 1
-        if self.use_recent_behavior:
-            # Keep low-cardinality recent behavior type/time embeddings stable,
-            # but apply the same cold-restart policy to the high-cardinality
-            # hashed object embedding as other sparse id embeddings.
-            skip_count += 2
-            if self.recent_behavior_item_hash_size > 0:
-                max_reinitable_vocab = max(
-                    max_reinitable_vocab,
-                    self.recent_behavior_item_hash_size,
-                )
-                if self.recent_behavior_item_hash_size > cardinality_threshold:
-                    nn.init.xavier_normal_(self.recent_behavior_item_embedding.weight.data)
-                    self.recent_behavior_item_embedding.weight.data[0, :] = 0
-                    reinit_ptrs.add(self.recent_behavior_item_embedding.weight.data_ptr())
-                    reinit_count += 1
-                else:
-                    skip_count += 1
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
                      f"(vocab>{cardinality_threshold}), kept {skip_count}, "
@@ -1761,7 +1689,6 @@ class PCVRHyFormer(nn.Module):
         time_bucket_ids: torch.Tensor,
         hist_hour_ids: torch.Tensor,
         hist_weekday_ids: torch.Tensor,
-        exposure_hour_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
         B, S, L = seq.shape
@@ -1787,8 +1714,6 @@ class PCVRHyFormer(nn.Module):
             token_emb = token_emb + self.hist_hour_embedding(hist_hour_ids)
         if self.num_hist_weekday_buckets > 0:
             token_emb = token_emb + self.hist_weekday_embedding(hist_weekday_ids)
-        if self.num_exposure_hour_buckets > 0:
-            token_emb = token_emb + self.exposure_hour_embedding(exposure_hour_ids)
 
         return token_emb
 
@@ -1859,51 +1784,6 @@ class PCVRHyFormer(nn.Module):
             )
         return F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
 
-    def _hash_recent_item_ids(self, item_ids: torch.Tensor) -> torch.Tensor:
-        """Map raw object ids to a bounded embedding space, preserving 0 padding."""
-        if self.recent_behavior_item_hash_size <= 0:
-            return item_ids.new_zeros(item_ids.shape)
-        positive = item_ids > 0
-        hashed = ((item_ids - 1).remainder(self.recent_behavior_item_hash_size)) + 1
-        return torch.where(positive, hashed, item_ids.new_zeros(item_ids.shape))
-
-    def _project_recent_behavior_token(
-        self,
-        domain_ids: torch.Tensor,
-        time_bucket_ids: torch.Tensor,
-        item_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        """Pool recent cross-domain behavior ids to one fixed-width token."""
-        B = domain_ids.shape[0]
-        if not self.use_recent_behavior or domain_ids.shape[1] == 0:
-            return domain_ids.new_zeros(B, 1, self.d_model, dtype=torch.float)
-
-        valid = (domain_ids > 0) & (time_bucket_ids > 0)
-        behavior_emb = (
-            self.recent_behavior_domain_embedding(domain_ids)
-            + self.recent_behavior_time_embedding(time_bucket_ids)
-        )
-        if self.recent_behavior_item_hash_size > 0:
-            item_hash_ids = self._hash_recent_item_ids(item_ids)
-            behavior_emb = behavior_emb + self.recent_behavior_item_embedding(item_hash_ids)
-
-        mask = valid.unsqueeze(-1).to(dtype=behavior_emb.dtype)
-        denom = mask.sum(dim=1).clamp_min(1.0)
-        pooled = (behavior_emb * mask).sum(dim=1) / denom
-        return pooled.unsqueeze(1)
-
-    def _regularize_recent_behavior_token(
-        self,
-        recent_behavior_tok: torch.Tensor,
-    ) -> torch.Tensor:
-        """Apply dropout and optional small learnable gate before residual add."""
-        recent_behavior_tok = self.recent_behavior_dropout(recent_behavior_tok)
-        if self.use_recent_behavior_gate:
-            recent_behavior_tok = (
-                torch.sigmoid(self.recent_behavior_gate) * recent_behavior_tok
-            )
-        return recent_behavior_tok
-
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1916,16 +1796,6 @@ class PCVRHyFormer(nn.Module):
         ns_parts = [user_ns]
         if self.has_user_dense:
             user_dense_tok = self._project_user_dense_token(inputs.user_dense_feats)  # (B, 1, D)
-            if self.use_recent_behavior:
-                recent_behavior_tok = self._project_recent_behavior_token(
-                    inputs.recent_behavior_domain_ids,
-                    inputs.recent_behavior_time_bucket_ids,
-                    inputs.recent_behavior_item_ids,
-                )
-                user_dense_tok = (
-                    user_dense_tok
-                    + self._regularize_recent_behavior_token(recent_behavior_tok)
-                )
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1944,8 +1814,7 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
                 inputs.seq_hist_hours[domain],
-                inputs.seq_hist_weekdays[domain],
-                inputs.seq_exposure_hours[domain])
+                inputs.seq_hist_weekdays[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
@@ -1975,16 +1844,6 @@ class PCVRHyFormer(nn.Module):
         ns_parts = [user_ns]
         if self.has_user_dense:
             user_dense_tok = self._project_user_dense_token(inputs.user_dense_feats)
-            if self.use_recent_behavior:
-                recent_behavior_tok = self._project_recent_behavior_token(
-                    inputs.recent_behavior_domain_ids,
-                    inputs.recent_behavior_time_bucket_ids,
-                    inputs.recent_behavior_item_ids,
-                )
-                user_dense_tok = (
-                    user_dense_tok
-                    + self._regularize_recent_behavior_token(recent_behavior_tok)
-                )
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -2002,8 +1861,7 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
                 inputs.seq_hist_hours[domain],
-                inputs.seq_hist_weekdays[domain],
-                inputs.seq_exposure_hours[domain])
+                inputs.seq_hist_weekdays[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)

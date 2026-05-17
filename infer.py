@@ -35,9 +35,6 @@ from dataset import (
     NUM_TIME_BUCKETS,
     NUM_HIST_HOUR_BUCKETS,
     NUM_HIST_WEEKDAY_BUCKETS,
-    NUM_EXPOSURE_HOUR_BUCKETS,
-    DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC,
-    parse_domain_fid_map,
 )
 from model import PCVRHyFormer, ModelInput
 
@@ -74,16 +71,11 @@ _FALLBACK_MODEL_CFG = {
     'num_time_buckets': NUM_TIME_BUCKETS,
     'num_hist_hour_buckets': NUM_HIST_HOUR_BUCKETS,
     'num_hist_weekday_buckets': NUM_HIST_WEEKDAY_BUCKETS,
-    'num_exposure_hour_buckets': NUM_EXPOSURE_HOUR_BUCKETS,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
     'emb_skip_threshold': 0,
     'seq_id_threshold': 10000,
-    'recent_behavior_num_time_buckets': NUM_TIME_BUCKETS,
-    'recent_behavior_item_hash_size': 1000000,
-    'recent_behavior_dropout': 0.2,
-    'recent_behavior_gate_init': -2.0,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
@@ -92,7 +84,6 @@ _FALLBACK_MODEL_CFG = {
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
 _FALLBACK_BATCH_SIZE = 256
 _FALLBACK_NUM_WORKERS = 16
-_FALLBACK_RECENT_BEHAVIOR_K = 5
 
 
 # Hyperparameter keys used to build the model. Everything else in
@@ -187,85 +178,6 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing '{key}' and 'use_seq_hist_time'; "
                     "assuming legacy checkpoint without historical time embeddings")
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
-                logging.warning(
-                    f"train_config missing '{key}', using fallback = {cfg[key]}")
-            continue
-
-        if key == 'num_exposure_hour_buckets':
-            if key in train_config:
-                cfg[key] = train_config[key]
-            elif 'use_seq_exposure_hour' in train_config:
-                cfg[key] = (
-                    NUM_EXPOSURE_HOUR_BUCKETS
-                    if bool(train_config['use_seq_exposure_hour'])
-                    else 0
-                )
-            elif train_config:
-                cfg[key] = 0
-                logging.warning(
-                    "train_config missing exposure-hour settings; "
-                    "assuming legacy checkpoint without exposure-hour embeddings")
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
-                logging.warning(
-                    f"train_config missing '{key}', using fallback = {cfg[key]}")
-            continue
-
-        if key == 'recent_behavior_num_time_buckets':
-            if key in train_config:
-                cfg[key] = train_config[key]
-            elif 'recent_behavior_k' in train_config:
-                cfg[key] = (
-                    NUM_TIME_BUCKETS
-                    if int(train_config['recent_behavior_k']) > 0
-                    else 0
-                )
-            elif train_config:
-                cfg[key] = 0
-                logging.warning(
-                    "train_config missing recent behavior settings; "
-                    "assuming legacy checkpoint without recent behavior embeddings")
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
-                logging.warning(
-                    f"train_config missing '{key}', using fallback = {cfg[key]}")
-            continue
-
-        if key == 'recent_behavior_item_hash_size':
-            if key in train_config:
-                cfg[key] = train_config[key]
-            elif 'recent_behavior_k' in train_config:
-                cfg[key] = (
-                    _FALLBACK_MODEL_CFG[key]
-                    if int(train_config['recent_behavior_k']) > 0
-                    else 0
-                )
-            elif train_config:
-                cfg[key] = 0
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
-                logging.warning(
-                    f"train_config missing '{key}', using fallback = {cfg[key]}")
-            continue
-
-        if key == 'recent_behavior_dropout':
-            if key in train_config:
-                cfg[key] = train_config[key]
-            elif train_config:
-                cfg[key] = 0.0
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
-                logging.warning(
-                    f"train_config missing '{key}', using fallback = {cfg[key]}")
-            continue
-
-        if key == 'recent_behavior_gate_init':
-            if key in train_config:
-                cfg[key] = train_config[key]
-            elif train_config:
-                cfg[key] = None
             else:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
@@ -474,7 +386,6 @@ def _batch_to_model_input(
     seq_time_buckets: Dict[str, torch.Tensor] = {}
     seq_hist_hours: Dict[str, torch.Tensor] = {}
     seq_hist_weekdays: Dict[str, torch.Tensor] = {}
-    seq_exposure_hours: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
@@ -488,20 +399,6 @@ def _batch_to_model_input(
         seq_hist_weekdays[domain] = device_batch.get(
             f'{domain}_hist_weekday',
             torch.zeros(B, L, dtype=torch.long, device=device))
-        seq_exposure_hours[domain] = device_batch.get(
-            f'{domain}_exposure_hour',
-            torch.zeros(B, L, dtype=torch.long, device=device))
-
-    B = device_batch['user_int_feats'].shape[0]
-    recent_domain_ids = device_batch.get(
-        'recent_behavior_domain_ids',
-        torch.zeros(B, 0, dtype=torch.long, device=device))
-    recent_time_bucket_ids = device_batch.get(
-        'recent_behavior_time_bucket_ids',
-        torch.zeros(B, 0, dtype=torch.long, device=device))
-    recent_item_ids = device_batch.get(
-        'recent_behavior_item_ids',
-        torch.zeros(B, 0, dtype=torch.long, device=device))
 
     return ModelInput(
         user_int_feats=device_batch['user_int_feats'],
@@ -513,10 +410,6 @@ def _batch_to_model_input(
         seq_time_buckets=seq_time_buckets,
         seq_hist_hours=seq_hist_hours,
         seq_hist_weekdays=seq_hist_weekdays,
-        seq_exposure_hours=seq_exposure_hours,
-        recent_behavior_domain_ids=recent_domain_ids,
-        recent_behavior_time_bucket_ids=recent_time_bucket_ids,
-        recent_behavior_item_ids=recent_item_ids,
     )
 
 
@@ -548,12 +441,6 @@ def main() -> None:
     # ---- Data loading: reuse batch_size / num_workers from training config ----
     batch_size = int(train_config.get('batch_size', _FALLBACK_BATCH_SIZE))
     num_workers = int(train_config.get('num_workers', _FALLBACK_NUM_WORKERS))
-    recent_behavior_k = int(train_config.get(
-        'recent_behavior_k', _FALLBACK_RECENT_BEHAVIOR_K))
-    recent_behavior_item_fids = parse_domain_fid_map(train_config.get(
-        'recent_behavior_item_fids',
-        DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC,
-    ))
 
     test_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -563,8 +450,6 @@ def main() -> None:
         shuffle=False,
         buffer_batches=0,
         is_training=False,
-        recent_behavior_k=recent_behavior_k,
-        recent_behavior_item_fids=recent_behavior_item_fids,
     )
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")

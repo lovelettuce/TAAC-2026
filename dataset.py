@@ -190,43 +190,6 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
-# Default object/item fid used by the recent cross-domain behavior summary.
-# The schema has no semantic names, so keep this configurable from train.py.
-DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS: Dict[str, int] = {
-    'seq_a': 38,
-    'seq_b': 69,
-    'seq_c': 47,
-    'seq_d': 22,
-}
-DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS_SPEC = ','.join(
-    f'{domain}:{fid}'
-    for domain, fid in DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS.items()
-)
-
-
-def parse_domain_fid_map(spec: Optional[str]) -> Dict[str, int]:
-    """Parse ``seq_a:38,seq_b:69`` style fid maps."""
-    if spec is None:
-        return dict(DEFAULT_RECENT_BEHAVIOR_ITEM_FIDS)
-    spec = spec.strip()
-    if not spec:
-        return {}
-
-    result: Dict[str, int] = {}
-    for pair in spec.split(','):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if ':' not in pair:
-            raise ValueError(
-                f"Invalid domain fid pair {pair!r}; expected '<domain>:<fid>'")
-        domain, fid_str = pair.split(':', 1)
-        domain = domain.strip()
-        if not domain:
-            raise ValueError(f"Invalid empty domain in {pair!r}")
-        result[domain] = int(fid_str.strip())
-    return result
-
 # Historical behavior time-of-day / day-of-week buckets used as token-level
 # sequence features. 0 is reserved for padding/missing timestamp.
 SECONDS_PER_HOUR = 3600
@@ -234,7 +197,6 @@ SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 UNIX_EPOCH_WEEKDAY_OFFSET = 4  # 1970-01-01 is Thursday when Monday=0.
 NUM_HIST_HOUR_BUCKETS = 25     # 0=padding, 1..24=hour 0..23
 NUM_HIST_WEEKDAY_BUCKETS = 8   # 0=padding, 1..7=Monday..Sunday
-NUM_EXPOSURE_HOUR_BUCKETS = 25  # 0=padding, 1..24=exposure hour 0..23
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -260,8 +222,6 @@ class PCVRParquetDataset(IterableDataset):
         is_training: bool = True,
         neg_keep_prob: float = 1.0,
         include_metadata: bool = True,
-        recent_behavior_k: int = 0,
-        recent_behavior_item_fids: Optional[Dict[str, int]] = None,
     ) -> None:
         """
         Args:
@@ -286,10 +246,6 @@ class PCVRParquetDataset(IterableDataset):
                 yielded batches. Training does not consume them after time
                 buckets are built, so get_pcvr_data disables this to avoid
                 needless device copies and Python list handling.
-            recent_behavior_k: if positive, emit the top-K most recent
-                cross-domain historical behaviors as compact id tensors.
-            recent_behavior_item_fids: per-domain fid used as the behavior's
-                object/item id for the recent behavior summary.
         """
         super().__init__()
 
@@ -315,8 +271,6 @@ class PCVRParquetDataset(IterableDataset):
         self.is_training = is_training
         self.neg_keep_prob = neg_keep_prob
         self.include_metadata = include_metadata
-        self.recent_behavior_k = max(0, int(recent_behavior_k))
-        self.recent_behavior_item_fids = dict(recent_behavior_item_fids or {})
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -336,7 +290,6 @@ class PCVRParquetDataset(IterableDataset):
 
         # Load schema.json.
         self._load_schema(schema_path, seq_max_lens or {})
-        self._validate_recent_behavior_item_fids()
 
         # ---- Pre-compute column index lookup ----
         pf = pq.ParquetFile(self._parquet_files[0])
@@ -365,16 +318,9 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_seq_tb = {}
         self._buf_seq_hist_hour = {}
         self._buf_seq_hist_weekday = {}
-        self._buf_seq_exposure_hour = {}
         self._buf_seq_ts = {}
         self._buf_seq_td = {}
         self._buf_seq_lens = {}
-        self._buf_recent_domains = np.zeros(
-            (B, self.recent_behavior_k), dtype=np.int64)
-        self._buf_recent_time_buckets = np.zeros(
-            (B, self.recent_behavior_k), dtype=np.int64)
-        self._buf_recent_items = np.zeros(
-            (B, self.recent_behavior_k), dtype=np.int64)
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
@@ -382,7 +328,6 @@ class PCVRParquetDataset(IterableDataset):
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_hist_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_hist_weekday[domain] = np.zeros((B, max_len), dtype=np.int64)
-            self._buf_seq_exposure_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_ts[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
@@ -488,42 +433,6 @@ class PCVRParquetDataset(IterableDataset):
 
             # max_len: from seq_max_lens arg; unspecified domains fall back to 256.
             self._seq_maxlen[domain] = seq_max_lens.get(domain, 256)
-
-    def _validate_recent_behavior_item_fids(self) -> None:
-        """Validate recent-behavior object fids and cache their vocab sizes."""
-        self.recent_behavior_item_vocab_sizes: Dict[str, int] = {}
-        self._recent_behavior_item_slots: Dict[str, int] = {}
-        self._recent_behavior_domain_ids = {
-            domain: idx + 1 for idx, domain in enumerate(self.seq_domains)
-        }
-
-        if self.recent_behavior_k <= 0:
-            return
-
-        unknown_domains = sorted(
-            set(self.recent_behavior_item_fids) - set(self.seq_domains))
-        if unknown_domains:
-            raise ValueError(
-                "recent_behavior_item_fids contains unknown sequence domains: "
-                + ", ".join(unknown_domains)
-            )
-
-        for domain, item_fid in self.recent_behavior_item_fids.items():
-            ts_fid = self.ts_fids[domain]
-            if item_fid == ts_fid:
-                raise ValueError(
-                    f"recent behavior item fid for {domain} cannot be its "
-                    f"timestamp fid {ts_fid}")
-            if item_fid not in self.seq_vocab_sizes[domain]:
-                raise ValueError(
-                    f"recent behavior item fid {item_fid} is not present in "
-                    f"{domain} sequence features")
-            self.recent_behavior_item_vocab_sizes[domain] = (
-                self.seq_vocab_sizes[domain][item_fid]
-            )
-            self._recent_behavior_item_slots[domain] = (
-                self.sideinfo_fids[domain].index(item_fid)
-            )
 
     def _build_read_columns(self) -> List[str]:
         """Return the minimal Parquet column projection needed for this dataset."""
@@ -819,67 +728,6 @@ class PCVRParquetDataset(IterableDataset):
 
         out[out <= 0] = 0
 
-    def _fill_recent_behavior_features(
-        self,
-        B: int,
-        timestamps: "npt.NDArray[np.int64]",
-        candidate_ts: List["npt.NDArray[np.int64]"],
-        candidate_domain_ids: List["npt.NDArray[np.int64]"],
-        candidate_item_ids: List["npt.NDArray[np.int64]"],
-    ) -> Tuple[
-        "npt.NDArray[np.int64]",
-        "npt.NDArray[np.int64]",
-        "npt.NDArray[np.int64]",
-    ]:
-        """Fill top-K cross-domain recent behavior ids.
-
-        Output ids are embedding-ready: 0 is padding, valid domains are
-        1..num_domains and valid time buckets are 1..len(BUCKET_BOUNDARIES).
-        """
-        recent_domains = self._buf_recent_domains[:B]
-        recent_time_buckets = self._buf_recent_time_buckets[:B]
-        recent_items = self._buf_recent_items[:B]
-        recent_domains[:] = 0
-        recent_time_buckets[:] = 0
-        recent_items[:] = 0
-
-        if self.recent_behavior_k <= 0 or not candidate_ts:
-            return recent_domains, recent_time_buckets, recent_items
-
-        all_ts = np.concatenate(candidate_ts, axis=1)
-        all_domains = np.concatenate(candidate_domain_ids, axis=1)
-        all_items = np.concatenate(candidate_item_ids, axis=1)
-        valid = (all_ts > 0) & (all_items > 0)
-
-        time_diff = timestamps.reshape(-1, 1) - all_ts
-        np.maximum(time_diff, 0, out=time_diff)
-        time_diff[~valid] = np.iinfo(np.int64).max
-
-        take_count = min(self.recent_behavior_k, time_diff.shape[1])
-        order = np.argsort(time_diff, axis=1, kind='stable')[:, :take_count]
-        selected_valid = np.take_along_axis(valid, order, axis=1)
-        selected_diff = np.take_along_axis(time_diff, order, axis=1)
-        selected_domains = np.take_along_axis(all_domains, order, axis=1)
-        selected_items = np.take_along_axis(all_items, order, axis=1)
-
-        raw_buckets = np.searchsorted(
-            BUCKET_BOUNDARIES, selected_diff.ravel())
-        np.clip(
-            raw_buckets, 0, len(BUCKET_BOUNDARIES) - 1,
-            out=raw_buckets,
-        )
-        bucket_ids = raw_buckets.reshape(B, take_count) + 1
-
-        recent_domains[:, :take_count] = selected_domains
-        recent_time_buckets[:, :take_count] = bucket_ids
-        recent_items[:, :take_count] = selected_items
-
-        recent_domains[:, :take_count][~selected_valid] = 0
-        recent_time_buckets[:, :take_count][~selected_valid] = 0
-        recent_items[:, :take_count][~selected_valid] = 0
-
-        return recent_domains, recent_time_buckets, recent_items
-
     # Backwards-compatible alias kept for bench_raw_dataset.py and other
     # external callers that pre-date the rename. New code should call
     # `_pad_varlen_int_column` directly.
@@ -931,11 +779,6 @@ class PCVRParquetDataset(IterableDataset):
         batch, labels, timestamps = self._maybe_downsample_record_batch(
             batch, labels, timestamps)
         B = batch.num_rows
-
-        exposure_hour_ids = np.remainder(timestamps, SECONDS_PER_DAY)
-        np.floor_divide(exposure_hour_ids, SECONDS_PER_HOUR, out=exposure_hour_ids)
-        exposure_hour_ids += 1
-        exposure_hour_ids[timestamps <= 0] = 0
 
         user_ids = (
             batch.column(self._col_idx['user_id']).to_pylist()
@@ -1009,9 +852,6 @@ class PCVRParquetDataset(IterableDataset):
             result['user_id'] = user_ids
 
         # ---- Sequence features: fused padding directly into the 3D buffer ----
-        recent_candidate_ts: List["npt.NDArray[np.int64]"] = []
-        recent_candidate_domain_ids: List["npt.NDArray[np.int64]"] = []
-        recent_candidate_item_ids: List["npt.NDArray[np.int64]"] = []
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             side_plan, ts_ci = self._seq_plan[domain]
@@ -1061,15 +901,9 @@ class PCVRParquetDataset(IterableDataset):
             time_bucket = self._buf_seq_tb[domain][:B]
             hist_hour = self._buf_seq_hist_hour[domain][:B]
             hist_weekday = self._buf_seq_hist_weekday[domain][:B]
-            exposure_hour = self._buf_seq_exposure_hour[domain][:B]
             time_bucket[:] = 0
             hist_hour[:] = 0
             hist_weekday[:] = 0
-            exposure_hour[:] = 0
-            if B > 0:
-                valid_tokens = np.arange(max_len).reshape(1, -1) < lengths.reshape(-1, 1)
-                exposure_hour[:] = exposure_hour_ids.reshape(-1, 1)
-                exposure_hour[~valid_tokens] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_padded = self._buf_seq_ts[domain][:B]
@@ -1105,39 +939,9 @@ class PCVRParquetDataset(IterableDataset):
                 hist_weekday += 1
                 hist_weekday[~valid_ts] = 0
 
-                item_slot = self._recent_behavior_item_slots.get(domain)
-                if self.recent_behavior_k > 0 and item_slot is not None:
-                    item_values = out[:, item_slot, :]
-                    domain_ids = np.full(
-                        ts_padded.shape,
-                        self._recent_behavior_domain_ids[domain],
-                        dtype=np.int64,
-                    )
-                    recent_candidate_ts.append(ts_padded)
-                    recent_candidate_domain_ids.append(domain_ids)
-                    recent_candidate_item_ids.append(item_values)
-
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
             result[f'{domain}_hist_hour'] = torch.from_numpy(hist_hour.copy())
             result[f'{domain}_hist_weekday'] = torch.from_numpy(hist_weekday.copy())
-            result[f'{domain}_exposure_hour'] = torch.from_numpy(exposure_hour.copy())
-
-        if self.recent_behavior_k > 0:
-            recent_domains, recent_time_buckets, recent_items = (
-                self._fill_recent_behavior_features(
-                    B,
-                    timestamps,
-                    recent_candidate_ts,
-                    recent_candidate_domain_ids,
-                    recent_candidate_item_ids,
-                )
-            )
-            result['recent_behavior_domain_ids'] = torch.from_numpy(
-                recent_domains.copy())
-            result['recent_behavior_time_bucket_ids'] = torch.from_numpy(
-                recent_time_buckets.copy())
-            result['recent_behavior_item_ids'] = torch.from_numpy(
-                recent_items.copy())
 
         return result
 
@@ -1157,8 +961,6 @@ def get_pcvr_data(
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
     neg_keep_prob: Optional[float] = None,
-    recent_behavior_k: int = 0,
-    recent_behavior_item_fids: Optional[Dict[str, int]] = None,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -1224,8 +1026,6 @@ def get_pcvr_data(
         clip_vocab=clip_vocab,
         neg_keep_prob=neg_keep_prob,
         include_metadata=False,
-        recent_behavior_k=recent_behavior_k,
-        recent_behavior_item_fids=recent_behavior_item_fids,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -1250,8 +1050,6 @@ def get_pcvr_data(
         clip_vocab=clip_vocab,
         neg_keep_prob=1.0,
         include_metadata=False,
-        recent_behavior_k=recent_behavior_k,
-        recent_behavior_item_fids=recent_behavior_item_fids,
     )
     _valid_kw = {}
     if valid_num_workers > 0:

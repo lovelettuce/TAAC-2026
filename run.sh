@@ -36,7 +36,4 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --amp_dtype bf16 \
     --reinit_sparse_after_epoch 1 \
     --reinit_cardinality_threshold 1 \
-    --recent_behavior_dropout 0.2 \
-    --recent_behavior_gate_init -2.0 \
-    --recent_behavior_item_hash_size 20000 \
     "$@"
