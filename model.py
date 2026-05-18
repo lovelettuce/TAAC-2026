@@ -981,6 +981,126 @@ class MultiSeqHyFormerBlock(nn.Module):
         return next_q_list, next_ns, next_seqs, next_masks
 
 
+class TargetAwareDINInterest(nn.Module):
+    """Target-aware DIN pooling over multiple behavior sequence domains."""
+
+    def __init__(
+        self,
+        d_model: int,
+        num_sequences: int,
+        hidden_mult: int = 2,
+        dropout: float = 0.0,
+        use_user_context: bool = True,
+        has_user_dense: bool = False,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.num_sequences = num_sequences
+        self.use_user_context = use_user_context
+        self.has_user_dense = has_user_dense
+
+        if use_user_context:
+            user_ctx_in_dim = d_model * (2 if has_user_dense else 1)
+            self.user_context_proj = nn.Sequential(
+                nn.Linear(user_ctx_in_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+            query_in_dim = 2 * d_model
+            attn_in_dim = 5 * d_model
+        else:
+            self.user_context_proj = None
+            query_in_dim = d_model
+            attn_in_dim = 4 * d_model
+
+        self.query_proj = nn.Sequential(
+            nn.Linear(query_in_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
+
+        hidden_dim = d_model * hidden_mult
+        self.attention_mlp = nn.Sequential(
+            nn.Linear(attn_in_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.interest_proj = nn.Sequential(
+            nn.Linear(num_sequences * d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+        )
+
+    def _build_user_context(
+        self,
+        user_ns: torch.Tensor,
+        user_dense_tok: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if not self.use_user_context:
+            return None
+
+        parts = [user_ns.mean(dim=1)]
+        if self.has_user_dense:
+            if user_dense_tok is None:
+                parts.append(user_ns.new_zeros(user_ns.shape[0], self.d_model))
+            else:
+                parts.append(user_dense_tok.squeeze(1))
+        return self.user_context_proj(torch.cat(parts, dim=-1))
+
+    def _pool_one_domain(
+        self,
+        seq_tokens: torch.Tensor,
+        seq_mask: torch.Tensor,
+        query: torch.Tensor,
+        user_context: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        B, L, _ = seq_tokens.shape
+        query_expanded = query.unsqueeze(1).expand(B, L, self.d_model)
+        attn_parts = [
+            seq_tokens,
+            query_expanded,
+            seq_tokens - query_expanded,
+            seq_tokens * query_expanded,
+        ]
+        if user_context is not None:
+            attn_parts.append(user_context.unsqueeze(1).expand(B, L, self.d_model))
+
+        scores = self.attention_mlp(torch.cat(attn_parts, dim=-1)).squeeze(-1)
+        scores = scores.masked_fill(seq_mask, torch.finfo(scores.dtype).min)
+        weights = torch.softmax(scores, dim=1)
+        weights = weights.masked_fill(seq_mask, 0.0)
+        denom = weights.sum(dim=1, keepdim=True).clamp_min(
+            torch.finfo(weights.dtype).eps)
+        weights = weights / denom
+
+        return torch.bmm(weights.unsqueeze(1), seq_tokens).squeeze(1)
+
+    def forward(
+        self,
+        item_ns: torch.Tensor,
+        user_ns: torch.Tensor,
+        user_dense_tok: Optional[torch.Tensor],
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+    ) -> torch.Tensor:
+        item_query = item_ns.mean(dim=1)
+        user_context = self._build_user_context(user_ns, user_dense_tok)
+
+        if user_context is not None:
+            query_input = torch.cat([item_query, user_context], dim=-1)
+        else:
+            query_input = item_query
+        query = self.query_proj(query_input)
+
+        interests = [
+            self._pool_one_domain(seq_tokens, seq_mask, query, user_context)
+            for seq_tokens, seq_mask in zip(seq_tokens_list, seq_masks_list)
+        ]
+        return self.interest_proj(torch.cat(interests, dim=-1))
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # PCVRHyFormer Main Model
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1306,6 +1426,10 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        # DIN interest branch
+        use_din_interest: bool = False,
+        din_hidden_mult: int = 2,
+        din_use_user_context: bool = True,
     ) -> None:
         super().__init__()
 
@@ -1323,6 +1447,9 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.use_din_interest = use_din_interest
+        self.din_hidden_mult = din_hidden_mult
+        self.din_use_user_context = din_use_user_context
 
         # ================== NS Tokens Construction ==================
 
@@ -1529,6 +1656,24 @@ class PCVRHyFormer(nn.Module):
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
+
+        # Target-aware DIN interest branch. This is fused after the HyFormer
+        # backbone so it does not change NS-token count or RankMixer's T.
+        if self.use_din_interest:
+            self.din_interest = TargetAwareDINInterest(
+                d_model=d_model,
+                num_sequences=self.num_sequences,
+                hidden_mult=din_hidden_mult,
+                dropout=dropout_rate,
+                use_user_context=din_use_user_context,
+                has_user_dense=self.has_user_dense,
+            )
+            self.din_gate = nn.Sequential(
+                nn.Linear(2 * d_model, d_model),
+                nn.Sigmoid(),
+            )
+            self.din_dropout = nn.Dropout(dropout_rate)
+            self.din_fusion_norm = nn.LayerNorm(d_model)
 
         # Classifier
         self.clsfier = nn.Sequential(
@@ -1784,6 +1929,28 @@ class PCVRHyFormer(nn.Module):
             )
         return F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
 
+    def _fuse_din_interest(
+        self,
+        hy_out: torch.Tensor,
+        item_ns: torch.Tensor,
+        user_ns: torch.Tensor,
+        user_dense_tok: Optional[torch.Tensor],
+        seq_tokens_list: List[torch.Tensor],
+        seq_masks_list: List[torch.Tensor],
+    ) -> torch.Tensor:
+        if not self.use_din_interest:
+            return hy_out
+
+        din_out = self.din_interest(
+            item_ns=item_ns,
+            user_ns=user_ns,
+            user_dense_tok=user_dense_tok,
+            seq_tokens_list=seq_tokens_list,
+            seq_masks_list=seq_masks_list,
+        )
+        gate = self.din_gate(torch.cat([hy_out, din_out], dim=-1))
+        return self.din_fusion_norm(hy_out + gate * self.din_dropout(din_out))
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1794,6 +1961,7 @@ class PCVRHyFormer(nn.Module):
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
         ns_parts = [user_ns]
+        user_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = self._project_user_dense_token(inputs.user_dense_feats)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
@@ -1823,10 +1991,12 @@ class PCVRHyFormer(nn.Module):
         q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
 
         # 4. Dropout + MultiSeqHyFormerBlock stack + output projection
-        output = self._run_multi_seq_blocks(
+        hy_out = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+        output = self._fuse_din_interest(
+            hy_out, item_ns, user_ns, user_dense_tok, seq_tokens_list, seq_masks_list)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1842,6 +2012,7 @@ class PCVRHyFormer(nn.Module):
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
         ns_parts = [user_ns]
+        user_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = self._project_user_dense_token(inputs.user_dense_feats)
             ns_parts.append(user_dense_tok)
@@ -1868,10 +2039,12 @@ class PCVRHyFormer(nn.Module):
 
         q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
 
-        output = self._run_multi_seq_blocks(
+        hy_out = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+        output = self._fuse_din_interest(
+            hy_out, item_ns, user_ns, user_dense_tok, seq_tokens_list, seq_masks_list)
 
         logits = self.clsfier(output)
         return logits, output

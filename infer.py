@@ -79,6 +79,9 @@ _FALLBACK_MODEL_CFG = {
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
+    'use_din_interest': False,
+    'din_hidden_mult': 2,
+    'din_use_user_context': True,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -479,6 +482,18 @@ def main() -> None:
 
     # ---- Build model: every structural hyperparameter is resolved from train_config ----
     model_cfg = resolve_model_cfg(train_config)
+    if 'use_din_interest' not in train_config:
+        ckpt_uses_din = any(
+            key.startswith('din_interest.')
+            or key.startswith('din_gate.')
+            or key.startswith('din_fusion_norm.')
+            for key in state_dict.keys()
+        )
+        model_cfg['use_din_interest'] = ckpt_uses_din
+        if ckpt_uses_din:
+            logging.warning(
+                "train_config missing 'use_din_interest', but checkpoint "
+                "contains DIN parameters; enabling DIN for strict load.")
 
     # ns_groups_json also comes from training config (e.g. run.sh may have
     # passed an empty string to disable it). When trainer.py has copied the

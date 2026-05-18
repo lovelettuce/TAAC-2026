@@ -178,6 +178,18 @@ def parse_args() -> argparse.Namespace:
                         help='Enable RoPE positional encoding in sequence attention')
     parser.add_argument('--rope_base', type=float, default=10000.0,
                         help='RoPE base frequency (default 10000)')
+    parser.add_argument('--use_din_interest', action='store_true', default=False,
+                        help='Enable target-aware DIN interest pooling over sequence domains')
+    parser.add_argument('--no_din_interest', dest='use_din_interest',
+                        action='store_false',
+                        help='Disable target-aware DIN interest pooling')
+    parser.add_argument('--din_hidden_mult', type=int, default=2,
+                        help='DIN attention hidden multiplier relative to d_model')
+    parser.add_argument('--din_use_user_context', action='store_true', default=True,
+                        help='Use user NS/dense context in DIN query and attention scoring')
+    parser.add_argument('--no_din_user_context', dest='din_use_user_context',
+                        action='store_false',
+                        help='Disable user context in DIN interest pooling')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -374,6 +386,9 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "use_din_interest": args.use_din_interest,
+        "din_hidden_mult": args.din_hidden_mult,
+        "din_use_user_context": args.din_use_user_context,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
@@ -383,6 +398,10 @@ def main() -> None:
     num_ns = model.num_ns
     T = args.num_queries * num_sequences + num_ns
     logging.info(f"PCVRHyFormer model created: num_ns={num_ns}, T={T}, d_model={args.d_model}, rank_mixer_mode={args.rank_mixer_mode}")
+    logging.info(
+        f"DIN interest: enabled={args.use_din_interest}, "
+        f"hidden_mult={args.din_hidden_mult}, "
+        f"use_user_context={args.din_use_user_context}")
     logging.info(f"User NS groups: {user_ns_groups}")
     logging.info(f"Item NS groups: {item_ns_groups}")
     total_params = sum(p.numel() for p in model.parameters())
