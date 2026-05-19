@@ -16,7 +16,7 @@ class ModelInput(NamedTuple):
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
-    seq_hist_hours: dict    # {domain: tensor [B, L]}
+    seq_hist_hours: dict    # {domain: tensor [B, L, 2]}
     seq_hist_weekdays: dict  # {domain: tensor [B, L]}
 
 
@@ -1295,7 +1295,7 @@ class PCVRHyFormer(nn.Module):
         seq_causal: bool = False,
         action_num: int = 1,
         num_time_buckets: int = 65,
-        num_hist_hour_buckets: int = 25,
+        num_hist_hour_buckets: int = 2,
         num_hist_weekday_buckets: int = 8,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
@@ -1480,8 +1480,7 @@ class PCVRHyFormer(nn.Module):
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
         if num_hist_hour_buckets > 0:
-            self.hist_hour_embedding = nn.Embedding(
-                num_hist_hour_buckets, d_model, padding_idx=0)
+            self.hist_hour_projection = nn.Linear(2, d_model, bias=False)
         if num_hist_weekday_buckets > 0:
             self.hist_weekday_embedding = nn.Embedding(
                 num_hist_weekday_buckets, d_model, padding_idx=0)
@@ -1576,8 +1575,7 @@ class PCVRHyFormer(nn.Module):
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
         if self.num_hist_hour_buckets > 0:
-            nn.init.xavier_normal_(self.hist_hour_embedding.weight.data)
-            self.hist_hour_embedding.weight.data[0, :] = 0
+            nn.init.xavier_normal_(self.hist_hour_projection.weight.data)
         if self.num_hist_weekday_buckets > 0:
             nn.init.xavier_normal_(self.hist_weekday_embedding.weight.data)
             self.hist_weekday_embedding.weight.data[0, :] = 0
@@ -1651,7 +1649,7 @@ class PCVRHyFormer(nn.Module):
                 else:
                     skip_count += 1
 
-        # time_embedding is always preserved
+        # Time feature parameters are always preserved by this embedding-only reinit path.
         if self.num_time_buckets > 0:
             skip_count += 1
         if self.num_hist_hour_buckets > 0:
@@ -1679,6 +1677,35 @@ class PCVRHyFormer(nn.Module):
         sparse_ptrs = {p.data_ptr() for p in self.get_sparse_params()}
         return [p for p in self.parameters() if p.data_ptr() not in sparse_ptrs]
 
+    def _normalize_hist_hour_features(
+        self,
+        hist_hour_feats: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return ``[B, L, 2]`` cos/sin hour features.
+
+        New data batches already provide cyclic features. The 2D-id path keeps
+        older batches usable by converting 1..24 hour ids to cos/sin on the fly.
+        """
+        if hist_hour_feats.dim() == 3:
+            if hist_hour_feats.shape[-1] != 2:
+                raise ValueError(
+                    "seq_hist_hours must have last dimension 2 when provided "
+                    f"as cyclic features, got shape={tuple(hist_hour_feats.shape)}")
+            return hist_hour_feats.to(dtype=dtype)
+
+        if hist_hour_feats.dim() != 2:
+            raise ValueError(
+                "seq_hist_hours must be either [B, L] hour ids or [B, L, 2] "
+                f"cyclic features, got shape={tuple(hist_hour_feats.shape)}")
+
+        hour_ids = hist_hour_feats.to(dtype=dtype)
+        valid = hour_ids > 0
+        hour = (hour_ids - 1.0).clamp(min=0.0, max=23.0)
+        phase = hour * (2.0 * math.pi / 24.0)
+        feats = torch.stack((torch.cos(phase), torch.sin(phase)), dim=-1)
+        return feats * valid.unsqueeze(-1).to(dtype=dtype)
+
     def _embed_seq_domain(
         self,
         seq: torch.Tensor,
@@ -1687,7 +1714,7 @@ class PCVRHyFormer(nn.Module):
         is_id: List[bool],
         emb_index: List[int],
         time_bucket_ids: torch.Tensor,
-        hist_hour_ids: torch.Tensor,
+        hist_hour_feats: torch.Tensor,
         hist_weekday_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
@@ -1711,7 +1738,9 @@ class PCVRHyFormer(nn.Module):
         if self.num_time_buckets > 0:
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
         if self.num_hist_hour_buckets > 0:
-            token_emb = token_emb + self.hist_hour_embedding(hist_hour_ids)
+            hour_feats = self._normalize_hist_hour_features(
+                hist_hour_feats, token_emb.dtype)
+            token_emb = token_emb + self.hist_hour_projection(hour_feats)
         if self.num_hist_weekday_buckets > 0:
             token_emb = token_emb + self.hist_weekday_embedding(hist_weekday_ids)
 

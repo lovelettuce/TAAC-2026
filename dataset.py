@@ -190,12 +190,16 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
-# Historical behavior time-of-day / day-of-week buckets used as token-level
-# sequence features. 0 is reserved for padding/missing timestamp.
+# Historical behavior time-of-day / day-of-week features used as token-level
+# sequence features. Hour is emitted as a 2D cos/sin periodic vector, with
+# all-zero reserved for padding/missing timestamp. Weekday remains bucketed.
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 UNIX_EPOCH_WEEKDAY_OFFSET = 4  # 1970-01-01 is Thursday when Monday=0.
-NUM_HIST_HOUR_BUCKETS = 25     # 0=padding, 1..24=hour 0..23
+HIST_HOUR_CYCLIC_DIM = 2
+HIST_HOUR_RADIANS_PER_BUCKET = (2.0 * np.pi) / 24.0
+# Backward-compatible config name: positive value means hour feature enabled.
+NUM_HIST_HOUR_BUCKETS = HIST_HOUR_CYCLIC_DIM
 NUM_HIST_WEEKDAY_BUCKETS = 8   # 0=padding, 1..7=Monday..Sunday
 
 
@@ -326,7 +330,8 @@ class PCVRParquetDataset(IterableDataset):
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
-            self._buf_seq_hist_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_hist_hour[domain] = np.zeros(
+                (B, max_len, HIST_HOUR_CYCLIC_DIM), dtype=np.float32)
             self._buf_seq_hist_weekday[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_ts[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.int64)
@@ -902,7 +907,7 @@ class PCVRParquetDataset(IterableDataset):
             hist_hour = self._buf_seq_hist_hour[domain][:B]
             hist_weekday = self._buf_seq_hist_weekday[domain][:B]
             time_bucket[:] = 0
-            hist_hour[:] = 0
+            hist_hour[:] = 0.0
             hist_weekday[:] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
@@ -928,10 +933,14 @@ class PCVRParquetDataset(IterableDataset):
                 # Historical behavior occurrence time, computed only from
                 # per-token sequence timestamps. These features deliberately
                 # avoid using the current sample timestamp's hour/weekday.
-                np.remainder(ts_padded, SECONDS_PER_DAY, out=hist_hour)
-                np.floor_divide(hist_hour, SECONDS_PER_HOUR, out=hist_hour)
-                hist_hour += 1
-                hist_hour[~valid_ts] = 0
+                hour_of_day = np.floor_divide(
+                    np.remainder(ts_padded, SECONDS_PER_DAY),
+                    SECONDS_PER_HOUR,
+                ).astype(np.float32, copy=False)
+                hour_phase = hour_of_day * HIST_HOUR_RADIANS_PER_BUCKET
+                np.cos(hour_phase, out=hist_hour[:, :, 0])
+                np.sin(hour_phase, out=hist_hour[:, :, 1])
+                hist_hour[~valid_ts] = 0.0
 
                 np.floor_divide(ts_padded, SECONDS_PER_DAY, out=hist_weekday)
                 hist_weekday += UNIX_EPOCH_WEEKDAY_OFFSET

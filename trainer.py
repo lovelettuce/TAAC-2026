@@ -458,7 +458,7 @@ class PCVRHyFormerRankingTrainer:
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
             seq_hist_hours[domain] = device_batch.get(
                 f'{domain}_hist_hour',
-                torch.zeros(B, L, dtype=torch.long, device=self.device))
+                torch.zeros(B, L, 2, dtype=torch.float32, device=self.device))
             seq_hist_weekdays[domain] = device_batch.get(
                 f'{domain}_hist_weekday',
                 torch.zeros(B, L, dtype=torch.long, device=self.device))

@@ -395,7 +395,7 @@ def _batch_to_model_input(
             torch.zeros(B, L, dtype=torch.long, device=device))
         seq_hist_hours[domain] = device_batch.get(
             f'{domain}_hist_hour',
-            torch.zeros(B, L, dtype=torch.long, device=device))
+            torch.zeros(B, L, 2, dtype=torch.float32, device=device))
         seq_hist_weekdays[domain] = device_batch.get(
             f'{domain}_hist_weekday',
             torch.zeros(B, L, dtype=torch.long, device=device))
