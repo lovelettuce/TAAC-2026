@@ -165,9 +165,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_time_buckets', dest='use_time_buckets', action='store_false',
                         help='Disable the time-bucket embedding')
     parser.add_argument('--use_seq_hist_time', action='store_true', default=True,
-                        help='Enable historical hour cos/sin projection and weekday embeddings on sequence tokens')
+                        help='Enable historical hour/weekday cos/sin 4D MLP on sequence tokens')
     parser.add_argument('--no_seq_hist_time', dest='use_seq_hist_time', action='store_false',
-                        help='Disable historical hour/weekday embeddings on sequence tokens')
+                        help='Disable historical hour/weekday time features on sequence tokens')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '

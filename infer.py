@@ -314,6 +314,20 @@ def load_model_state_strict(
             "model constructed by build_model does NOT match the checkpoint. "
             "Check that train_config.json in the ckpt dir is present and matches "
             "the training hyperparameters.")
+        try:
+            incompatible = model.load_state_dict(state_dict, strict=False)
+            missing = list(incompatible.missing_keys)
+            unexpected = list(incompatible.unexpected_keys)
+            if missing:
+                logging.error(f"Missing checkpoint keys: {missing[:40]}")
+            if unexpected:
+                logging.error(f"Unexpected checkpoint keys: {unexpected[:40]}")
+            if len(missing) > 40 or len(unexpected) > 40:
+                logging.error(
+                    f"State-dict mismatch truncated: missing={len(missing)}, "
+                    f"unexpected={len(unexpected)}")
+        except RuntimeError as detail_error:
+            logging.error(f"Non-strict load also failed: {detail_error}")
         raise e
 
 
@@ -368,6 +382,56 @@ def _checkpoint_uses_paired_user_features(
     return False
 
 
+def _align_hist_time_cfg_to_checkpoint(
+    model_cfg: Dict[str, Any],
+    state_dict: Dict[str, torch.Tensor],
+) -> None:
+    """Make historical time-feature config match checkpoint parameter names."""
+    has_mlp4 = any(key.startswith("hist_time_mlp.") for key in state_dict.keys())
+    has_separate = any(
+        key.startswith("hist_hour_projection.")
+        or key.startswith("hist_weekday_projection.")
+        for key in state_dict.keys()
+    )
+    has_legacy_embedding = any(
+        key.startswith("hist_hour_embedding.")
+        or key.startswith("hist_weekday_embedding.")
+        for key in state_dict.keys()
+    )
+
+    if has_mlp4:
+        if (
+            int(model_cfg.get("num_hist_hour_buckets", 0)) <= 0
+            or int(model_cfg.get("num_hist_weekday_buckets", 0)) <= 0
+        ):
+            logging.warning(
+                "Checkpoint contains hist_time_mlp parameters, but train_config "
+                "resolved historical time buckets as disabled. Enabling the "
+                "4D historical time MLP to match the checkpoint.")
+        model_cfg["num_hist_hour_buckets"] = NUM_HIST_HOUR_BUCKETS
+        model_cfg["num_hist_weekday_buckets"] = NUM_HIST_WEEKDAY_BUCKETS
+        return
+
+    if has_separate or has_legacy_embedding:
+        logging.warning(
+            "Checkpoint uses an older historical time-feature parameterization "
+            "(separate projection or embedding). The current model code builds "
+            "the 4D hist_time_mlp path when historical time features are enabled; "
+            "use the matching model code or migrate the checkpoint if strict load "
+            "still fails.")
+        return
+
+    if (
+        int(model_cfg.get("num_hist_hour_buckets", 0)) > 0
+        or int(model_cfg.get("num_hist_weekday_buckets", 0)) > 0
+    ):
+        logging.warning(
+            "Checkpoint has no historical time-feature parameters. Disabling "
+            "historical time features for inference model construction.")
+    model_cfg["num_hist_hour_buckets"] = 0
+    model_cfg["num_hist_weekday_buckets"] = 0
+
+
 def _batch_to_model_input(
     batch: Dict[str, Any],
     device: str,
@@ -398,7 +462,7 @@ def _batch_to_model_input(
             torch.zeros(B, L, 2, dtype=torch.float32, device=device))
         seq_hist_weekdays[domain] = device_batch.get(
             f'{domain}_hist_weekday',
-            torch.zeros(B, L, dtype=torch.long, device=device))
+            torch.zeros(B, L, 2, dtype=torch.float32, device=device))
 
     return ModelInput(
         user_int_feats=device_batch['user_int_feats'],
@@ -479,6 +543,7 @@ def main() -> None:
 
     # ---- Build model: every structural hyperparameter is resolved from train_config ----
     model_cfg = resolve_model_cfg(train_config)
+    _align_hist_time_cfg_to_checkpoint(model_cfg, state_dict)
 
     # ns_groups_json also comes from training config (e.g. run.sh may have
     # passed an empty string to disable it). When trainer.py has copied the
