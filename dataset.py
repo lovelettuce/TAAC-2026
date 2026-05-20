@@ -191,7 +191,7 @@ BUCKET_BOUNDARIES = np.array([
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
 # Historical behavior time-of-day / day-of-week features used as token-level
-# sequence features. Hour and weekday are emitted as 2D sin/cos periodic
+# sequence features. Hour and weekday are emitted as 2D cos/sin periodic
 # vectors, with all-zero reserved for padding/missing timestamp.
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
@@ -941,8 +941,8 @@ class PCVRParquetDataset(IterableDataset):
                     SECONDS_PER_HOUR,
                 ).astype(np.float32, copy=False)
                 hour_phase = hour_of_day * HIST_HOUR_RADIANS_PER_BUCKET
-                np.sin(hour_phase, out=hist_hour[:, :, 0])
-                np.cos(hour_phase, out=hist_hour[:, :, 1])
+                np.cos(hour_phase, out=hist_hour[:, :, 0])
+                np.sin(hour_phase, out=hist_hour[:, :, 1])
                 hist_hour[~valid_ts] = 0.0
 
                 weekday_index = np.remainder(
@@ -951,8 +951,8 @@ class PCVRParquetDataset(IterableDataset):
                     7,
                 ).astype(np.float32, copy=False)
                 weekday_phase = weekday_index * HIST_WEEKDAY_RADIANS_PER_BUCKET
-                np.sin(weekday_phase, out=hist_weekday[:, :, 0])
-                np.cos(weekday_phase, out=hist_weekday[:, :, 1])
+                np.cos(weekday_phase, out=hist_weekday[:, :, 0])
+                np.sin(weekday_phase, out=hist_weekday[:, :, 1])
                 hist_weekday[~valid_ts] = 0.0
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())

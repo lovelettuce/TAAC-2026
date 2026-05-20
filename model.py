@@ -16,8 +16,8 @@ class ModelInput(NamedTuple):
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
-    seq_hist_hours: dict    # {domain: tensor [B, L, 2]}
-    seq_hist_weekdays: dict  # {domain: tensor [B, L, 2]}
+    seq_hist_hours: dict    # {domain: tensor [B, L, 2], cos/sin}
+    seq_hist_weekdays: dict  # {domain: tensor [B, L, 2], cos/sin}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1479,10 +1479,12 @@ class PCVRHyFormer(nn.Module):
         # ================== Time Interval Bucket Embedding (optional) ==================
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
-        if num_hist_hour_buckets > 0:
-            self.hist_hour_projection = nn.Linear(2, d_model, bias=False)
-        if num_hist_weekday_buckets > 0:
-            self.hist_weekday_projection = nn.Linear(2, d_model, bias=False)
+        if num_hist_hour_buckets > 0 or num_hist_weekday_buckets > 0:
+            self.hist_time_mlp = nn.Sequential(
+                nn.Linear(4, d_model, bias=False),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model, bias=False),
+            )
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1573,10 +1575,10 @@ class PCVRHyFormer(nn.Module):
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
-        if self.num_hist_hour_buckets > 0:
-            nn.init.xavier_normal_(self.hist_hour_projection.weight.data)
-        if self.num_hist_weekday_buckets > 0:
-            nn.init.xavier_normal_(self.hist_weekday_projection.weight.data)
+        if self.num_hist_hour_buckets > 0 or self.num_hist_weekday_buckets > 0:
+            for module in self.hist_time_mlp:
+                if isinstance(module, nn.Linear):
+                    nn.init.xavier_normal_(module.weight.data)
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1650,9 +1652,7 @@ class PCVRHyFormer(nn.Module):
         # Time feature parameters are always preserved by this embedding-only reinit path.
         if self.num_time_buckets > 0:
             skip_count += 1
-        if self.num_hist_hour_buckets > 0:
-            skip_count += 1
-        if self.num_hist_weekday_buckets > 0:
+        if self.num_hist_hour_buckets > 0 or self.num_hist_weekday_buckets > 0:
             skip_count += 1
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
@@ -1680,10 +1680,10 @@ class PCVRHyFormer(nn.Module):
         hist_hour_feats: torch.Tensor,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Return ``[B, L, 2]`` sin/cos hour features.
+        """Return ``[B, L, 2]`` cos/sin hour features.
 
         New data batches already provide cyclic features. The 2D-id path keeps
-        older batches usable by converting 1..24 hour ids to sin/cos on the fly.
+        older batches usable by converting 1..24 hour ids to cos/sin on the fly.
         """
         if hist_hour_feats.dim() == 3:
             if hist_hour_feats.shape[-1] != 2:
@@ -1701,7 +1701,7 @@ class PCVRHyFormer(nn.Module):
         valid = hour_ids > 0
         hour = (hour_ids - 1.0).clamp(min=0.0, max=23.0)
         phase = hour * (2.0 * math.pi / 24.0)
-        feats = torch.stack((torch.sin(phase), torch.cos(phase)), dim=-1)
+        feats = torch.stack((torch.cos(phase), torch.sin(phase)), dim=-1)
         return feats * valid.unsqueeze(-1).to(dtype=dtype)
 
     def _normalize_hist_weekday_features(
@@ -1709,10 +1709,10 @@ class PCVRHyFormer(nn.Module):
         hist_weekday_feats: torch.Tensor,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Return ``[B, L, 2]`` sin/cos weekday features.
+        """Return ``[B, L, 2]`` cos/sin weekday features.
 
         New data batches already provide cyclic features. The 2D-id path keeps
-        older batches usable by converting 1..7 weekday ids to sin/cos on the fly.
+        older batches usable by converting 1..7 weekday ids to cos/sin on the fly.
         """
         if hist_weekday_feats.dim() == 3:
             if hist_weekday_feats.shape[-1] != 2:
@@ -1730,8 +1730,31 @@ class PCVRHyFormer(nn.Module):
         valid = weekday_ids > 0
         weekday = (weekday_ids - 1.0).clamp(min=0.0, max=6.0)
         phase = weekday * (2.0 * math.pi / 7.0)
-        feats = torch.stack((torch.sin(phase), torch.cos(phase)), dim=-1)
+        feats = torch.stack((torch.cos(phase), torch.sin(phase)), dim=-1)
         return feats * valid.unsqueeze(-1).to(dtype=dtype)
+
+    def _make_hist_time_features(
+        self,
+        hist_hour_feats: torch.Tensor,
+        hist_weekday_feats: torch.Tensor,
+        token_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        """Concatenate hour and weekday cos/sin features into ``[B, L, 4]``."""
+        B, L = token_emb.shape[:2]
+        dtype = token_emb.dtype
+
+        if self.num_hist_hour_buckets > 0:
+            hour_feats = self._normalize_hist_hour_features(hist_hour_feats, dtype)
+        else:
+            hour_feats = token_emb.new_zeros(B, L, 2)
+
+        if self.num_hist_weekday_buckets > 0:
+            weekday_feats = self._normalize_hist_weekday_features(
+                hist_weekday_feats, dtype)
+        else:
+            weekday_feats = token_emb.new_zeros(B, L, 2)
+
+        return torch.cat([hour_feats, weekday_feats], dim=-1)
 
     def _embed_seq_domain(
         self,
@@ -1764,14 +1787,10 @@ class PCVRHyFormer(nn.Module):
         # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
         if self.num_time_buckets > 0:
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
-        if self.num_hist_hour_buckets > 0:
-            hour_feats = self._normalize_hist_hour_features(
-                hist_hour_feats, token_emb.dtype)
-            token_emb = token_emb + self.hist_hour_projection(hour_feats)
-        if self.num_hist_weekday_buckets > 0:
-            weekday_feats = self._normalize_hist_weekday_features(
-                hist_weekday_feats, token_emb.dtype)
-            token_emb = token_emb + self.hist_weekday_projection(weekday_feats)
+        if self.num_hist_hour_buckets > 0 or self.num_hist_weekday_buckets > 0:
+            hist_time_feats = self._make_hist_time_features(
+                hist_hour_feats, hist_weekday_feats, token_emb)
+            token_emb = token_emb + self.hist_time_mlp(hist_time_feats)
 
         return token_emb
 
