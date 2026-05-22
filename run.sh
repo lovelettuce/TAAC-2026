@@ -8,6 +8,7 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 #    --user_ns_tokens 5 \
 #    --item_ns_tokens 2 \
 #    --num_queries 2 \
+#    --seq_gate_type dynamic \
 #    --ns_groups_json "" \
 #    --emb_skip_threshold 1000000 \
 #    --neg_keep_prob 0.85 \
@@ -29,9 +30,10 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type group \
     --ns_groups_json "${SCRIPT_DIR}/ns_groups.json" \
     --num_queries 1 \
+    --seq_gate_type dynamic \
     --emb_skip_threshold 1000000 \
     --num_workers 9 \
-    --num_epochs 5 \
+    --num_epochs 7 \
     --amp \
     --amp_dtype bf16 \
     --reinit_sparse_after_epoch 1 \

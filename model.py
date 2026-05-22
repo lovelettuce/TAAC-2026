@@ -495,6 +495,61 @@ class MultiSeqQueryGenerator(nn.Module):
         return q_tokens_list
 
 
+class DynamicSeqBehaviorGate(nn.Module):
+    """Sample-level gate over sequence behavior domains."""
+
+    def __init__(
+        self,
+        d_model: int,
+        num_sequences: int,
+        hidden_mult: int = 4,
+    ) -> None:
+        super().__init__()
+        self.num_sequences = num_sequences
+
+        hidden_dim = d_model * hidden_mult
+        self.score_mlp = nn.Sequential(
+            nn.LayerNorm(d_model * 2),
+            nn.Linear(d_model * 2, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.domain_bias = nn.Parameter(torch.zeros(num_sequences))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        final_linear = self.score_mlp[-1]
+        nn.init.zeros_(final_linear.weight)
+        nn.init.zeros_(final_linear.bias)
+
+    @staticmethod
+    def _masked_mean(
+        seq_tokens: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        valid_mask = (~padding_mask).unsqueeze(-1).to(dtype=seq_tokens.dtype)
+        seq_sum = (seq_tokens * valid_mask).sum(dim=1)
+        seq_count = valid_mask.sum(dim=1).clamp(min=1)
+        return seq_sum / seq_count
+
+    def forward(
+        self,
+        curr_ns: torch.Tensor,
+        curr_seqs: List[torch.Tensor],
+        curr_masks: List[torch.Tensor],
+    ) -> torch.Tensor:
+        ns_ctx = curr_ns.mean(dim=1)
+        scores = []
+        for i, (seq_tokens, padding_mask) in enumerate(zip(curr_seqs, curr_masks)):
+            seq_ctx = self._masked_mean(seq_tokens, padding_mask)
+            gate_input = torch.cat([ns_ctx, seq_ctx], dim=-1)
+            score = self.score_mlp(gate_input).squeeze(-1) + self.domain_bias[i]
+            scores.append(score)
+
+        score_tensor = torch.stack(scores, dim=1)
+        return F.softmax(score_tensor, dim=1) * self.num_sequences
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Sequence Encoders
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1302,6 +1357,7 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        seq_gate_type: str = 'none',
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1322,7 +1378,11 @@ class PCVRHyFormer(nn.Module):
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
+        if seq_gate_type not in ('none', 'dynamic'):
+            raise ValueError(f"Unknown seq_gate_type: {seq_gate_type}")
+        self.seq_gate_type = seq_gate_type
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.last_seq_gate_weights = None
 
         # ================== NS Tokens Construction ==================
 
@@ -1520,6 +1580,16 @@ class PCVRHyFormer(nn.Module):
             self.rotary_emb = RotaryEmbedding(dim=head_dim, base=rope_base)
         else:
             self.rotary_emb = None
+
+        # ================== Sequence Behavior Gate ==================
+        if seq_gate_type == 'dynamic':
+            self.seq_behavior_gate = DynamicSeqBehaviorGate(
+                d_model=d_model,
+                num_sequences=self.num_sequences,
+                hidden_mult=hidden_mult,
+            )
+        else:
+            self.seq_behavior_gate = None
 
         # Output projection
         self.output_proj = nn.Sequential(
@@ -1843,6 +1913,16 @@ class PCVRHyFormer(nn.Module):
                 rope_cos_list=rope_cos_list,
                 rope_sin_list=rope_sin_list,
             )
+
+        if self.seq_behavior_gate is not None:
+            gate_weights = self.seq_behavior_gate(curr_ns, curr_seqs, curr_masks)
+            self.last_seq_gate_weights = gate_weights.detach()
+            curr_qs = [
+                q * gate_weights[:, i].view(-1, 1, 1)
+                for i, q in enumerate(curr_qs)
+            ]
+        else:
+            self.last_seq_gate_weights = None
 
         # Output: concatenate all sequences' Q tokens then project via MLP
         B = curr_qs[0].shape[0]
