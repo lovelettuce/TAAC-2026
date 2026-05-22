@@ -50,7 +50,8 @@ logging.basicConfig(
 #
 # These MUST match the argparse defaults in ``train.py``; otherwise once the
 # fallback path is actually taken the built model will shape-mismatch the
-# saved state_dict.
+# saved state_dict. ``seq_gate_type`` intentionally falls back to ``none`` so
+# older checkpoints without gate parameters keep strict-load compatibility.
 #
 # Special note on ``num_time_buckets``: this value is strictly determined by
 # ``dataset.BUCKET_BOUNDARIES`` and is NOT an independent hyperparameter.
@@ -67,6 +68,7 @@ _FALLBACK_MODEL_CFG = {
     'dropout_rate': 0.01,
     'seq_top_k': 50,
     'seq_causal': False,
+    'seq_gate_type': 'none',
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
     'num_hist_hour_buckets': NUM_HIST_HOUR_BUCKETS,
