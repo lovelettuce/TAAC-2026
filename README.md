@@ -6,17 +6,17 @@
 
 ## 代码改动路径
 
-| 步骤 | 改动 | 主要文件 | 目的 |
-| --- | --- | --- | --- |
-| Baseline | 原始 PCVRHyFormer baseline | `dataset.py`, `model.py`, `train.py`, `trainer.py`, `utils.py` | 读取 Parquet，构建 NS tokens 和序列 tokens，训练二分类 PCVR 模型 |
-| 1 | 数据管道优化与负样本下采样 | `dataset.py`, `trainer.py`, `train.py` | 降低读取开销，并通过 importance correction 支持负采样训练 |
-| 2 | 用户 paired int+dense 特征融合 | `dataset.py`, `model.py`, `train.py`, `infer.py` | 对齐 `user_int` 和 `user_dense` 中共享 fid 的特征，避免 paired dense 重复走普通 dense 路径 |
-| 3 | 序列历史时间特征 | `dataset.py`, `model.py`, `trainer.py`, `infer.py` | 给历史行为 token 注入 hour/weekday 周期信息 |
-| 4 | 动态序列行为门控 | `model.py`, `train.py`, `infer.py` | 对不同 sequence domain 的贡献做 sample-level 自适应加权 |
-| 5 | 训练稳定性与性能参数 | `train.py`, `trainer.py`, `utils.py`, `model.py` | 控制 AMP、TF32、梯度裁剪、日志同步、Sparse Adagrad rebuild 和 EarlyStopping 显存 |
-| 6 | 自包含推理脚本 | `infer.py`, `trainer.py` | 从 checkpoint sidecar 自动复原模型结构并生成 `predictions.json` |
+| 步骤 | 改动 | 目的 |
+| --- | --- | --- |
+| Baseline | 原始 PCVRHyFormer baseline | 读取 Parquet，构建 NS tokens 和序列 tokens，训练二分类 PCVR 模型 |
+| 1 | 数据管道优化与负样本下采样 | 降低读取开销，并通过 importance correction 支持负采样训练 |
+| 2 | 用户 paired int+dense 特征融合 | 对齐 `user_int` 和 `user_dense` 中共享 fid 的特征，避免 paired dense 重复走普通 dense 路径 |
+| 3 | 序列历史时间特征 | 给历史行为 token 注入 hour/weekday 周期信息 |
+| 4 | 动态序列行为门控 | 对不同 sequence domain 的贡献做 sample-level 自适应加权 |
+| 5 | 训练稳定性与性能参数 | 控制 AMP、TF32、梯度裁剪、日志同步、Sparse Adagrad rebuild 和 EarlyStopping 显存 |
+| 6 | 自包含推理脚本 | 从 checkpoint sidecar 自动复原模型结构并生成 `predictions.json` |
 
-## 1. 数据管道与负采样
+### 1. 数据管道与负采样
 
 当前 `dataset.py` 对数据读取做了几类工程优化。
 
@@ -49,7 +49,7 @@ weights = torch.where(
 loss = (bce * weights).sum() / weights.sum().clamp_min(1.0)
 ```
 
-## 2. 用户 paired int+dense 特征融合
+### 2. 用户 paired int+dense 特征融合
 
 当前代码显式把 `user_int_feats_{62-66,89-91}` 和 `user_dense_feats_{62-66,89-91}` 当作成对特征处理。
 
@@ -85,7 +85,7 @@ return F.silu(self.user_dense_proj(user_dense_feats)).unsqueeze(1)
 
 这样 paired dense 不会既参与 paired fusion，又重复进入普通 dense token。
 
-## 3. 序列历史时间特征
+### 3. 序列历史时间特征
 
 原 baseline 已有 `timestamp - seq_ts` 的 time bucket。当前代码额外加入历史行为发生时刻自身的周期特征，分别是 hour-of-day 和 weekday。
 
@@ -121,7 +121,7 @@ token_emb = token_emb + self.hist_time_mlp(hist_time_feats)
 
 这条路径是 token 级历史时间特征，不是在 attention score 中直接加时间 bias。
 
-## 4. 动态序列行为门控
+### 4. 动态序列行为门控
 
 当前模型新增 `DynamicSeqBehaviorGate`，用于给不同 sequence domain 学习 sample-level 权重。
 
@@ -151,7 +151,7 @@ curr_qs = [
 
 训练入口通过 `--seq_gate_type` 控制，当前默认是 `dynamic`；也可以设为 `none` 关闭。
 
-## 5. 训练稳定性与性能改造
+### 5. 训练稳定性与性能改造
 
 当前 `train.py` 和 `trainer.py` 增加了一批训练控制参数。
 
@@ -202,7 +202,7 @@ self.sparse_optimizer.zero_grad(set_to_none=True)
 
 Sparse Adagrad rebuild 也做了保护：当 `reinit_cardinality_threshold <= 0` 或实际没有 embedding 被 reinit 时，不重建 optimizer，避免无效扰动 optimizer state。
 
-## 6. EarlyStopping 与 checkpoint sidecar
+### 6. EarlyStopping 与 checkpoint sidecar
 
 `utils.py` 中的 `EarlyStopping.best_model` 不再深拷贝 CUDA tensor，而是复制到 CPU。
 
@@ -223,7 +223,7 @@ return {
 
 `_handle_validation_result` 只在确认新 best 时写 sidecar，避免产生只有配置文件但没有 `model.pt` 的无效 checkpoint 目录。
 
-## 7. 推理脚本
+### 7. 推理脚本
 
 当前新增 `infer.py`，用于比赛评估环境中加载 checkpoint 并输出 `predictions.json`。
 
@@ -276,3 +276,31 @@ infer.py     # checkpoint-first 模型复原、strict load、预测输出 predic
 - sequence token 同时拥有 time bucket 和历史 hour/weekday 周期特征。
 - 不同 sequence domain 通过动态 gate 做自适应加权。
 - checkpoint 保存足够的 sidecar，让 `infer.py` 能按训练结构复原模型。
+
+---
+
+## 我的感想
+
+这是我第一次参加搜广推比赛，也是第一次参加 AI 方面的竞赛，没有相关的比赛经验。最开始做的时候先跑了一遍 baseline，然后直接开始闷头对 focal loss 调参数，并没有一个系统性的规划。现在复盘下来应该这样做：
+
+1. 首先跑通 baseline，分析 baseline 大概有哪些可以调参的部分。
+2. **对数据做详细的EDA**。现在开源的高分方案绝大多数提分点都是在数据侧进行 EDA 后做的：
+    - **Focal Loss**：PVCR 任务正负样本、难易样本分布不均，BCE 不是最优解；
+    - **`(user_dense_feat, user_int_feat) - pair`**：源于官方的描述，同时分析数据可以考虑做 `log1p` 变换。
+
+### 待完善的地方
+
+1. 此次比赛的实验记录不充分；
+2. 消融实验不完全，想到一个新 idea 就直接做了。
+
+
+## 可以提分但我没想到的点
+
+1. 训练时对模型做 EMA；
+2. 模型侧：对 NS Tokens 的数目、`d_model` 做 scale up; semi-local 因果掩码；
+3. 数据侧：更细粒度的时间特征。
+    - 时区转换：把 Unix 时间转换到北京时间
+    - 特殊节日。
+4. 训练推理：EMA。
+
+待补充。如有建议可以在 issue 里提出。
